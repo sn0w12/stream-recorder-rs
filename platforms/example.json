@@ -34,7 +34,9 @@
         {
             "endpoint": "streams/{stream_id}/playback",
             "extract": {
-                "playback_url": "data.hls_url"
+                "cdn_host": "data.cdn_host",
+                "stream_key": "data.stream_key",
+                "playback_url": "https://{cdn_host}/hls/{stream_key}/master/{stream_key}.m3u8"
             }
         }
     ]

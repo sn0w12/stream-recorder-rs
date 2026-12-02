@@ -49,7 +49,9 @@ pub struct PipelineStep {
     pub live_check: Option<LiveCheck>,
     /// Variables to extract from the response JSON and add to the variable map.
     /// Keys are variable names; values are dot-notation JSON paths
-    /// (supports array indexing, e.g. `response[0].id`).
+    /// (supports array indexing, e.g. `response[0].id`). When a path does not
+    /// resolve, a value containing `{variable}` placeholders is rendered as a
+    /// template from the variables collected so far.
     #[serde(default)]
     pub extract: HashMap<String, String>,
 }

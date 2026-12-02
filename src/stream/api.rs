@@ -1,5 +1,7 @@
 use crate::config::Config;
-use crate::platform::{LiveCheck, PipelineOutcome, PlatformConfig, extract_json_value};
+use crate::platform::{
+    LiveCheck, PipelineOutcome, PipelineStep, PlatformConfig, extract_json_value,
+};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -37,6 +39,64 @@ fn substitute_variables(template: &str, vars: &HashMap<String, String>) -> Strin
         resolved = resolved.replace(&format!("{{{}}}", var_key), var_val);
     }
     resolved
+}
+
+/// Renders an extract spec as a template when it contains `{variable}`
+/// placeholders. Returns `None` when there are no placeholders or any
+/// placeholder still has no value in `vars`.
+fn render_extract_template(spec: &str, vars: &HashMap<String, String>) -> Option<String> {
+    if !spec.contains('{') {
+        return None;
+    }
+    let rendered = substitute_variables(spec, vars);
+    if rendered.contains('{') || rendered.contains('}') {
+        return None;
+    }
+    Some(rendered)
+}
+
+/// Resolves an `extract` spec to a value, preferring the JSON path and
+/// falling back to template rendering for URLs built from earlier variables.
+fn resolve_extract_value(
+    spec: &str,
+    data: &Value,
+    vars: &HashMap<String, String>,
+) -> Option<String> {
+    extract_json_value(data, spec)
+        .and_then(json_value_to_string)
+        .or_else(|| render_extract_template(spec, vars))
+}
+
+/// Extracts all variables for a step, resolving JSON paths before templates so
+/// a template can use values extracted earlier in the same step.
+fn extract_step_variables(
+    step: &PipelineStep,
+    data: &Value,
+    vars: &mut HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut extracted = HashMap::new();
+
+    for (var_name, spec) in &step.extract {
+        if spec.contains('{') {
+            continue;
+        }
+        if let Some(value) = resolve_extract_value(spec, data, vars) {
+            vars.insert(var_name.clone(), value.clone());
+            extracted.insert(var_name.clone(), value);
+        }
+    }
+
+    for (var_name, spec) in &step.extract {
+        if !spec.contains('{') {
+            continue;
+        }
+        if let Some(value) = resolve_extract_value(spec, data, vars) {
+            vars.insert(var_name.clone(), value.clone());
+            extracted.insert(var_name.clone(), value);
+        }
+    }
+
+    extracted
 }
 
 /// Builds a `HeaderMap` from the platform's header configuration, performing
@@ -214,15 +274,7 @@ async fn run_pipeline_internal(
         }
 
         // Extract variables from the response.
-        let mut extracted_vars = HashMap::new();
-        for (var_name, json_path) in &step.extract {
-            if let Some(value_str) =
-                extract_json_value(&data, json_path).and_then(json_value_to_string)
-            {
-                vars.insert(var_name.clone(), value_str);
-                extracted_vars.insert(var_name.clone(), vars[var_name].clone());
-            }
-        }
+        let extracted_vars = extract_step_variables(step, &data, &mut vars);
 
         if collect_debug {
             debug_steps.push(PipelineDebugStep {
@@ -337,5 +389,80 @@ mod tests {
             header_map.get("X-Custom").unwrap().to_str().unwrap(),
             "Value {missing}"
         );
+    }
+
+    #[test]
+    fn test_resolve_extract_value_prefers_json_path() {
+        let data = serde_json::json!({"template_{username}": "from-json"});
+        let mut vars = HashMap::new();
+        vars.insert("username".to_string(), "alice".to_string());
+
+        assert_eq!(
+            resolve_extract_value("template_{username}", &data, &vars),
+            Some("from-json".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolve_extract_value_renders_template_when_path_is_missing() {
+        let data = serde_json::json!({"cam": {"streamName": "123"}});
+        let mut vars = HashMap::new();
+        vars.insert("stream_name".to_string(), "123".to_string());
+
+        assert_eq!(
+            resolve_extract_value(
+                "https://cdn.example/hls/{stream_name}/master/{stream_name}.m3u8",
+                &data,
+                &vars
+            ),
+            Some("https://cdn.example/hls/123/master/123.m3u8".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolve_extract_value_skips_template_with_unknown_variable() {
+        let data = serde_json::json!({});
+        let vars: HashMap<String, String> = HashMap::new();
+
+        assert_eq!(
+            resolve_extract_value("https://cdn.example/{stream_name}.m3u8", &data, &vars),
+            None
+        );
+    }
+
+    #[test]
+    fn test_resolve_extract_value_missing_path_without_placeholder_returns_none() {
+        let data = serde_json::json!({});
+        let vars: HashMap<String, String> = HashMap::new();
+
+        assert_eq!(
+            resolve_extract_value("data.playback_url", &data, &vars),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_step_variables_resolves_templates_after_paths() {
+        let mut extract = HashMap::new();
+        extract.insert("stream_name".to_string(), "cam.streamName".to_string());
+        extract.insert(
+            "playback_url".to_string(),
+            "https://cdn.example/{stream_name}.m3u8".to_string(),
+        );
+        let step = PipelineStep {
+            endpoint: String::new(),
+            live_check: None,
+            extract,
+        };
+        let data = serde_json::json!({"cam": {"streamName": "123"}});
+        let mut vars = HashMap::new();
+
+        let extracted = extract_step_variables(&step, &data, &mut vars);
+
+        assert_eq!(
+            extracted.get("playback_url").map(String::as_str),
+            Some("https://cdn.example/123.m3u8")
+        );
+        assert_eq!(vars.get("stream_name").map(String::as_str), Some("123"));
     }
 }

@@ -102,7 +102,9 @@ This is a good starting point for a custom platform:
         {
             "endpoint": "streams/{stream_id}/playback",
             "extract": {
-                "playback_url": "data.hls_url"
+                "cdn_host": "data.cdn_host",
+                "stream_key": "data.stream_key",
+                "playback_url": "https://{cdn_host}/hls/{stream_key}/master/{stream_key}.m3u8"
             }
         }
     ]
@@ -167,6 +169,22 @@ Examples:
 - `response.streams[1].title`
 
 If a path does not resolve, the value is treated as missing.
+
+#### Extract Templates
+
+If a path does not resolve and the extract value contains `{variable}`
+placeholders, it is rendered as a template using the variables collected so
+far. This builds URLs that are derived from earlier values:
+
+```json
+"extract": {
+    "playback_url": "https://cdn.example/{stream_name}/master/{stream_name}.m3u8"
+}
+```
+
+JSON paths take precedence over templates. Paths in the same step are resolved
+before templates, so a template can use a variable extracted in that step. A
+template that still contains an unresolved placeholder is skipped.
 
 ### Live Checks
 

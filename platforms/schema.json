@@ -129,10 +129,11 @@
                 },
                 "extract": {
                     "type": "object",
-                    "description": "Map of variable names to dot-notation JSON paths extracted from the response. Extracted variables are available in subsequent steps.",
+                    "description": "Map of variable names to dot-notation JSON paths extracted from the response. Extracted variables are available in subsequent steps. When a path does not resolve, a value containing '{variable}' placeholders is rendered as a template using the variables collected so far.",
                     "default": {},
                     "additionalProperties": {
-                        "type": "string"
+                        "type": "string",
+                        "description": "Dot-notation JSON path, or a template with '{variable}' placeholders for values that are not present in the response."
                     }
                 }
             }
