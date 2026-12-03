@@ -58,8 +58,8 @@ Every platform JSON file must contain these fields:
 - `steps`
 - `version`
 
-Optional fields include `icon`, `token_name`, `stream_recorder_version`,
-`source_url`, and `title_clean_regex`.
+Optional fields include `icon`, `token_name`, `fallback_base_urls`,
+`stream_recorder_version`, `source_url`, and `title_clean_regex`.
 
 ## Example
 
@@ -125,11 +125,17 @@ This is a good starting point for a custom platform:
 
 ### HTTP Setup
 
-| Field        | Required | Purpose                                                                                      |
-| ------------ | -------- | -------------------------------------------------------------------------------------------- |
-| `base_url`   | Yes      | Base URL for relative endpoints. It must end with `/`.                                       |
-| `headers`    | Yes      | Headers sent with each request. Use `{token}` as a placeholder where needed.                 |
-| `token_name` | No       | Keyring entry used to look up the auth token. If omitted, the platform does not require one. |
+| Field                | Required | Purpose                                                                                      |
+| -------------------- | -------- | -------------------------------------------------------------------------------------------- |
+| `base_url`           | Yes      | Base URL for relative endpoints. It must end with `/`.                                       |
+| `fallback_base_urls` | No       | Extra base URLs tried in order when a request fails. Each must end with `/`.                 |
+| `headers`            | Yes      | Headers sent with each request. Use `{token}` as a placeholder where needed.                 |
+| `token_name`         | No       | Keyring entry used to look up the auth token. If omitted, the platform does not require one. |
+
+`fallback_base_urls` is for sites that expose the same API on more than one
+domain. A relative endpoint is requested on `base_url` first. If that request
+fails, the next base URL is tried, and so on. The first successful response
+wins. Absolute endpoints are not affected.
 
 ### Pipeline
 

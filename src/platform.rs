@@ -221,6 +221,11 @@ pub struct PlatformConfig {
     pub name: String,
     /// Base URL prepended to relative endpoint paths. **Must** end with `/`.
     pub base_url: String,
+    /// Extra base URLs tried in order when the primary base URL returns an
+    /// error. Each entry **must** end with `/`. Useful when a site exposes
+    /// identical APIs on multiple domains and one is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_base_urls: Option<Vec<String>>,
     /// Optional URL to an icon image for the platform.
     pub icon: Option<String>,
     /// Keyring key name used to retrieve the authentication token
@@ -308,6 +313,17 @@ impl PlatformConfig {
                 source,
                 self.base_url
             ));
+        }
+        if let Some(ref fallbacks) = self.fallback_base_urls {
+            for fallback in fallbacks {
+                if !fallback.ends_with('/') {
+                    return Err(anyhow::anyhow!(
+                        "Platform config {}: `fallback_base_urls` entries must end with '/' (got '{}')",
+                        source,
+                        fallback
+                    ));
+                }
+            }
         }
         if self.steps.is_empty() {
             return Err(anyhow::anyhow!(
@@ -866,6 +882,7 @@ mod tests {
             name: "Test Platform".to_string(),
             icon: None,
             base_url: "https://example.com/api/".to_string(),
+            fallback_base_urls: None,
             token_name: None,
             headers: HashMap::new(),
             steps: vec![PipelineStep {
@@ -1097,6 +1114,31 @@ mod tests {
             .expect_err("empty version should fail validation")
             .to_string();
         assert!(err.contains("`version` must not be empty"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_validate_rejects_fallback_base_url_without_trailing_slash() {
+        let mut p = make_minimal_platform("badfallback");
+        p.fallback_base_urls = Some(vec!["https://mirror.example/api".to_string()]);
+        let err = p
+            .validate("test")
+            .expect_err("fallback URL without trailing slash should fail validation")
+            .to_string();
+        assert!(
+            err.contains("`fallback_base_urls` entries must end with '/'"),
+            "got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_accepts_fallback_base_urls() {
+        let mut p = make_minimal_platform("goodfallback");
+        p.fallback_base_urls = Some(vec![
+            "https://mirror.example/api/".to_string(),
+            "https://backup.example/api/".to_string(),
+        ]);
+        assert!(p.validate("test").is_ok());
     }
 
     #[test]

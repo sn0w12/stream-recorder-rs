@@ -13,6 +13,7 @@ fn sample_platform(title_clean_regex: Option<Vec<TitleCleanRule>>) -> PlatformCo
         id: "sample".to_string(),
         name: "Sample".to_string(),
         base_url: "https://example.com/api/".to_string(),
+        fallback_base_urls: None,
         icon: None,
         token_name: None,
         headers: HashMap::new(),

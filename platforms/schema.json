@@ -23,6 +23,14 @@
             "pattern": "^.*\\/$",
             "description": "Base URL prepended to relative endpoints; must end with '/'."
         },
+        "fallback_base_urls": {
+            "type": ["array", "null"],
+            "description": "Additional base URLs tried in order when a request to `base_url` fails. Each entry must end with '/'. Use this when a site serves the same API on several domains.",
+            "items": {
+                "type": "string",
+                "pattern": "^.*\\/$"
+            }
+        },
         "token_name": {
             "type": ["string", "null"],
             "description": "Keyring key for the auth token, or null/absent if authentication is not required."

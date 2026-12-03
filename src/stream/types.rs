@@ -96,6 +96,7 @@ mod tests {
             id: "test-platform".to_string(),
             name: "Test Platform".to_string(),
             base_url: "https://example.com/".to_string(),
+            fallback_base_urls: None,
             icon: None,
             token_name: None,
             headers: HashMap::new(),

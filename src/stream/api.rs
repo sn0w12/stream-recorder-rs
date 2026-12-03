@@ -118,38 +118,38 @@ fn build_headers(
     headers
 }
 
-/// Generic HTTP GET with retry logic, driven by the provided `PlatformConfig`.
-///
-/// If `url` starts with `http://` or `https://` it is used as-is; otherwise
-/// it is appended to `platform.base_url`. Respects `Retry-After` headers on
-/// 429 responses and applies exponential back-off on other errors.
-pub async fn fetch_with_platform(
-    url: &str,
-    platform: &PlatformConfig,
-    token: &str,
+/// Builds the request URLs for an endpoint. Absolute endpoints are used as-is;
+/// relative endpoints are tried on `base_url` first, then each fallback.
+fn endpoint_urls(url: &str, platform: &PlatformConfig) -> Vec<String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return vec![url.to_string()];
+    }
+
+    let mut urls = vec![format!("{}{}", platform.base_url, url)];
+    if let Some(fallbacks) = &platform.fallback_base_urls {
+        urls.extend(fallbacks.iter().map(|base| format!("{}{}", base, url)));
+    }
+    urls
+}
+
+/// Fetch helper for a single resolved URL. When `has_fallback` is set, a
+/// failed request is returned immediately so the caller can try the next base
+/// URL instead of retrying a blocked host.
+async fn fetch_endpoint(
+    client: &Client,
+    full_url: &str,
     max_retries: usize,
     initial_delay: f64,
+    has_fallback: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    let mut vars: HashMap<String, String> = HashMap::new();
-    vars.insert("token".to_string(), token.to_string());
-
-    let headers = build_headers(platform, &vars);
-    let client = Client::builder().default_headers(headers).build()?;
-
-    let full_url = if url.starts_with("http://") || url.starts_with("https://") {
-        url.to_string()
-    } else {
-        format!("{}{}", platform.base_url, url)
-    };
-
     let mut retry_count = 0;
     let mut delay = initial_delay;
     loop {
-        let response_result = client.get(&full_url).send().await;
+        let response_result = client.get(full_url).send().await;
         let response = match response_result {
             Ok(r) => r,
             Err(e) => {
-                if retry_count >= max_retries {
+                if has_fallback || retry_count >= max_retries {
                     return Err(e.into());
                 }
                 retry_count += 1;
@@ -178,7 +178,7 @@ pub async fn fetch_with_platform(
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             let trimmed = body.chars().take(500).collect::<String>();
-            if retry_count >= max_retries {
+            if has_fallback || retry_count >= max_retries {
                 return Err(format!("HTTP {status} on {full_url}: {trimmed}").into());
             }
             retry_count += 1;
@@ -190,6 +190,39 @@ pub async fn fetch_with_platform(
         let json: Value = response.json().await?;
         return Ok(json);
     }
+}
+
+/// Generic HTTP GET with retry logic, driven by the provided `PlatformConfig`.
+///
+/// If `url` starts with `http://` or `https://` it is used as-is; otherwise
+/// it is appended to `platform.base_url` and each of
+/// `platform.fallback_base_urls`. Respects `Retry-After` headers on 429
+/// responses and applies exponential back-off on other errors.
+pub async fn fetch_with_platform(
+    url: &str,
+    platform: &PlatformConfig,
+    token: &str,
+    max_retries: usize,
+    initial_delay: f64,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    vars.insert("token".to_string(), token.to_string());
+
+    let headers = build_headers(platform, &vars);
+    let client = Client::builder().default_headers(headers).build()?;
+
+    let urls = endpoint_urls(url, platform);
+    let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+
+    for (index, full_url) in urls.iter().enumerate() {
+        let has_fallback = index + 1 < urls.len();
+        match fetch_endpoint(&client, full_url, max_retries, initial_delay, has_fallback).await {
+            Ok(json) => return Ok(json),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "no endpoint URL to fetch".into()))
 }
 
 /// Executes the platform's fetch pipeline for a given username.
@@ -343,6 +376,7 @@ mod tests {
             name: "P1".to_string(),
             icon: None,
             base_url: "https://example.com/".to_string(),
+            fallback_base_urls: None,
             token_name: None,
             headers,
             steps: Vec::new(),
@@ -374,6 +408,7 @@ mod tests {
             name: "P2".to_string(),
             icon: None,
             base_url: "https://example.com/".to_string(),
+            fallback_base_urls: None,
             token_name: None,
             headers,
             steps: Vec::new(),
@@ -388,6 +423,59 @@ mod tests {
         assert_eq!(
             header_map.get("X-Custom").unwrap().to_str().unwrap(),
             "Value {missing}"
+        );
+    }
+
+    #[test]
+    fn test_endpoint_urls_uses_base_then_fallbacks() {
+        let platform = PlatformConfig {
+            id: "p3".to_string(),
+            name: "P3".to_string(),
+            icon: None,
+            base_url: "https://primary.example/api/".to_string(),
+            fallback_base_urls: Some(vec![
+                "https://mirror.example/api/".to_string(),
+                "https://backup.example/api/".to_string(),
+            ]),
+            token_name: None,
+            headers: HashMap::new(),
+            steps: Vec::new(),
+            source_url: None,
+            version: "1.0.0".to_string(),
+            stream_recorder_version: None,
+            title_clean_regex: None,
+        };
+
+        assert_eq!(
+            endpoint_urls("streams/123", &platform),
+            vec![
+                "https://primary.example/api/streams/123",
+                "https://mirror.example/api/streams/123",
+                "https://backup.example/api/streams/123",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_endpoint_urls_keeps_absolute_endpoint() {
+        let platform = PlatformConfig {
+            id: "p4".to_string(),
+            name: "P4".to_string(),
+            icon: None,
+            base_url: "https://primary.example/api/".to_string(),
+            fallback_base_urls: Some(vec!["https://mirror.example/api/".to_string()]),
+            token_name: None,
+            headers: HashMap::new(),
+            steps: Vec::new(),
+            source_url: None,
+            version: "1.0.0".to_string(),
+            stream_recorder_version: None,
+            title_clean_regex: None,
+        };
+
+        assert_eq!(
+            endpoint_urls("https://cdn.example/playlist.m3u8", &platform),
+            vec!["https://cdn.example/playlist.m3u8"]
         );
     }
 
