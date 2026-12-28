@@ -8,6 +8,7 @@ use std::collections::HashMap;
 pub enum TemplateValue {
     String(String),
     Array(Vec<String>),
+    Json(Value),
 }
 
 fn to_json_value(tv: &TemplateValue) -> Value {
@@ -16,6 +17,7 @@ fn to_json_value(tv: &TemplateValue) -> Value {
         TemplateValue::Array(arr) => {
             Value::Array(arr.iter().map(|s| Value::String(s.clone())).collect())
         }
+        TemplateValue::Json(value) => value.clone(),
     }
 }
 
@@ -75,13 +77,14 @@ pub fn render_template_with_extensions(
     let mut map = Map::new();
 
     for (k, v) in context.iter() {
-        map.insert(k.clone(), to_json_value(v));
-        if let TemplateValue::Array(arr) = v {
+        let value = to_json_value(v);
+        if let Value::Array(items) = &value {
             map.insert(
                 format!("{}_len", k),
-                Value::Number(Number::from(arr.len() as u64)),
+                Value::Number(Number::from(items.len() as u64)),
             );
         }
+        map.insert(k.clone(), value);
     }
 
     if !extensions.is_empty() {
@@ -165,6 +168,32 @@ mod tests {
             ),
             "alice:12"
         );
+    }
+
+    #[test]
+    fn template_json_values_support_nested_fields_and_arrays() {
+        let mut context = HashMap::new();
+        context.insert(
+            "gofile_raw_response".to_string(),
+            TemplateValue::Json(serde_json::json!({
+                "status": "ok",
+                "data": {
+                    "downloadPage": "https://gofile.io/d/abc",
+                    "files": [{"id": "file-1"}]
+                }
+            })),
+        );
+        context.insert(
+            "gofile_raw_responses".to_string(),
+            TemplateValue::Json(serde_json::json!([{"id": "one"}, {"id": "two"}])),
+        );
+
+        let rendered = render_template(
+            "{{gofile_raw_response.data.downloadPage}}|{{gofile_raw_response.data.files.[0].id}}|{{gofile_raw_responses_len}}",
+            &context,
+        );
+
+        assert_eq!(rendered, "https://gofile.io/d/abc|file-1|2");
     }
 
     #[test]

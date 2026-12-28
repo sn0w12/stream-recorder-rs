@@ -1,7 +1,7 @@
 use crate::extension::manifest::{EXTENSION_API_VERSION, ExtensionManifest, Hook};
+use crate::uploaders::UploadMap;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtensionIdentity {
@@ -127,23 +127,51 @@ impl HookContext {
     }
 }
 
-pub fn uploads_value(
-    video: &HashMap<String, Vec<String>>,
-    image: &HashMap<String, Vec<String>>,
-) -> Value {
-    fn entries(results: &HashMap<String, Vec<String>>) -> Value {
+pub fn uploads_value(video: &UploadMap, image: &UploadMap) -> Value {
+    fn entries(results: &UploadMap) -> Value {
         let mut names: Vec<&String> = results.keys().collect();
         names.sort();
         Value::Array(
             names
                 .into_iter()
                 .map(|name| {
+                    let record = &results[name];
                     let mut item = Map::new();
                     item.insert("uploader".to_string(), Value::String(name.clone()));
                     item.insert(
                         "urls".to_string(),
-                        Value::Array(results[name].iter().cloned().map(Value::String).collect()),
+                        Value::Array(record.urls.iter().cloned().map(Value::String).collect()),
                     );
+                    if let Some(folder_id) = &record.folder_id {
+                        item.insert("folder_id".to_string(), Value::String(folder_id.clone()));
+                    }
+                    let raw_responses = record.raw_responses();
+                    if !raw_responses.is_empty() {
+                        item.insert("raw_responses".to_string(), Value::Array(raw_responses));
+                        if let Some(raw_response) = record.raw_response_value() {
+                            item.insert("raw_response".to_string(), raw_response);
+                        }
+                    }
+                    if !record.extras().is_empty() {
+                        item.insert("extras".to_string(), record.extras_value());
+                        let mut extra_values = Map::new();
+                        for label in record.extra_labels() {
+                            extra_values.insert(
+                                label.to_string(),
+                                Value::Array(
+                                    record
+                                        .extra_values(label)
+                                        .into_iter()
+                                        .map(|value| Value::String(value.to_string()))
+                                        .collect(),
+                                ),
+                            );
+                        }
+                        item.insert("extra_values".to_string(), Value::Object(extra_values));
+                    }
+                    if !record.parts.is_empty() {
+                        item.insert("parts".to_string(), record.parts_value());
+                    }
                     Value::Object(item)
                 })
                 .collect(),

@@ -11,6 +11,8 @@ pub enum TokenAction {
     SaveBunkr { token: String },
     #[command(about = "Save the GoFile token securely")]
     SaveGofile { token: String },
+    #[command(about = "Save the Fileditch token securely")]
+    SaveFileditch { token: String },
     #[command(about = "Save the Filester token securely")]
     SaveFilester { token: String },
     #[command(
@@ -27,6 +29,8 @@ pub enum TokenAction {
     RemoveBunkr,
     #[command(about = "Remove the GoFile token from keyring")]
     RemoveGofile,
+    #[command(about = "Remove the Fileditch token from keyring")]
+    RemoveFileditch,
     #[command(about = "Remove the Filester token from keyring")]
     RemoveFilester,
     #[command(about = "Remove the Pixeldrain API key from keyring")]
@@ -41,6 +45,9 @@ pub fn handle_token_command(action: TokenAction) -> Result<()> {
     match action {
         TokenAction::SaveBunkr { token } => save_token(BUNKR_TOKEN_KEY, &token, "Bunkr token"),
         TokenAction::SaveGofile { token } => save_token(GOFILE_TOKEN_KEY, &token, "GoFile token"),
+        TokenAction::SaveFileditch { token } => {
+            save_token(FILEDITCH_TOKEN_KEY, &token, "Fileditch token")
+        }
         TokenAction::SaveFilester { token } => {
             save_token(FILESTER_TOKEN_KEY, &token, "Filester token")
         }
@@ -57,6 +64,7 @@ pub fn handle_token_command(action: TokenAction) -> Result<()> {
         }
         TokenAction::RemoveBunkr => remove_token(BUNKR_TOKEN_KEY, "Bunkr token"),
         TokenAction::RemoveGofile => remove_token(GOFILE_TOKEN_KEY, "GoFile token"),
+        TokenAction::RemoveFileditch => remove_token(FILEDITCH_TOKEN_KEY, "Fileditch token"),
         TokenAction::RemoveFilester => remove_token(FILESTER_TOKEN_KEY, "Filester token"),
         TokenAction::RemovePixeldrain => remove_token(PIXELDRAIN_TOKEN_KEY, "Pixeldrain API key"),
         TokenAction::RemoveGoonbox => {

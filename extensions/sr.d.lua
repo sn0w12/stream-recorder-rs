@@ -185,9 +185,28 @@ sr = {}
 ---@field status_code? integer
 ---@field retryable? boolean
 
+---@class UploadExtra
+---@field label string
+---@field kind "url"|"text"
+---@field value string
+---@field file? string
+---@field part? integer
+
+---@class UploadPart
+---@field file string
+---@field urls string[]
+---@field extras UploadExtra[]
+---@field raw_response? any
+
 ---@class UploadEntry
 ---@field uploader string
 ---@field urls string[]
+---@field folder_id? string
+---@field raw_response? any
+---@field raw_responses? any[]
+---@field extras? UploadExtra[]
+---@field extra_values? table<string, string[]>
+---@field parts? UploadPart[]
 
 ---@class UploadsContext
 ---@field video UploadEntry[]

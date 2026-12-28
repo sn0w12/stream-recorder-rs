@@ -6,8 +6,8 @@ use crate::extension::manifest::Hook;
 use crate::extension::runtime::{AbortRequest, HookOutcome, HookRequest};
 use crate::extension::{self, LoadedExtension, find_hook_extensions, runtime, store};
 use crate::stream::types::StreamInfo;
+use crate::uploaders::UploadMap;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -215,8 +215,8 @@ pub async fn after_upload(
     session_id: &str,
     stream_info: &StreamInfo,
     recording: &RecordingContext,
-    video_results: &HashMap<String, Vec<String>>,
-    image_results: &HashMap<String, Vec<String>>,
+    video_results: &UploadMap,
+    image_results: &UploadMap,
 ) {
     let session = session_context(session_id, stream_info);
     let session_dir = parent_dir(recording.file.as_deref());

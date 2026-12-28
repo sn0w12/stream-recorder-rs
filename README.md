@@ -359,8 +359,35 @@ The following variables are available in the template context:
 | `stream_title`        | String | Title of the stream                                  |
 | `duration`            | String | Duration of the stream                               |
 | `file_size`           | String | File size of the stream                              |
-| `<uploader>_urls`     | Array  | Array of an uploaders uploaded URLs                  |
-| `<uploader>_urls_len` | Number | Length of any array variable (e.g. `bunkr_urls_len`) |
+| `<uploader>_urls`               | Array            | Array of an uploader's uploaded URLs                                      |
+| `<uploader>_urls_len`           | Number           | Length of any array variable (e.g. `bunkr_urls_len`)                      |
+| `<uploader>_extra`             | String           | First value of an extra such as `direct`, `thumbnail`, or `file_id`       |
+| `<uploader>_extra_values`      | Array            | Every value for that extra across uploaded parts                         |
+| `<uploader>_extras`            | Array            | Every extra with `label`, `kind`, `value`, `file`, and `part` fields      |
+| `<uploader>_raw_response`      | Object or Array  | Raw response returned by the service, or an array for split uploads       |
+| `<uploader>_raw_responses`     | Array            | Raw response for every uploaded part                                      |
+| `<uploader>_parts`             | Array            | One object per uploaded part with `file`, `urls`, `extras`, and response  |
+| `<uploader>_folder_id`         | String           | Resolved destination folder, album, or list ID                            |
+
+Uploader extras map directly into template variables using their label. For
+example, `{{pixeldrain_direct}}` is the direct download URL,
+`{{goonbox_thumbnail}}` is the image thumbnail, and `{{goonbox_bbcode}}` is the
+BBCode embed string. For split uploads, `<uploader>_<label>` is the first value
+and `<uploader>_<label>_values` holds every part's value.
+
+| Service    | Extra labels                                                        |
+| ---------- | ------------------------------------------------------------------- |
+| Bunkr      | `filename` (text)                                                   |
+| GoFile     | `code`, `md5` (text)                                                |
+| Fileditch  | `embed` (url), `filename`, `size` (text)                            |
+| Filester   | `thumbnail` (url), `slug`, `file_id` (text)                         |
+| GoonBox    | `original`, `medium`, `thumbnail`, `direct` (url), `bbcode`, `width`, `height` (text) |
+| Pixeldrain | `direct`, `thumbnail` (url), `name`, `size` (text)                  |
+
+Raw response fields depend on the service. For example,
+`{{filester_raw_response.file_id}}` uses the raw Filester response. Services
+that do not return a response body leave the raw response variables empty.
+Array variables also get a matching `_len` variable.
 
 #### Testing Templates
 
@@ -380,7 +407,7 @@ Upload, retry, splitting, and folder handling come from the [upio](https://githu
 | ------------ | -------------------------- | --------------------------------------------------------------------------------------- |
 | Bunkr        | Token                      | Resolves or creates an album named after the streamer.                                  |
 | GoFile       | Token (optional)           | Anonymous uploads work; a token raises the limit and enables folders.                   |
-| Fileditch    | None                       | Public file hosting.                                                                     |
+| Fileditch    | Token (optional)           | Anonymous uploads work; a token lists uploads in your account.                          |
 | Filester     | Token (optional)           | Public file hosting; a token enables folder resolution.                                 |
 | Pixeldrain   | API key                    | Required. Create one at <https://pixeldrain.com/user/api_keys>. Folders are lists.       |
 | GoonBox      | Username and password      | Image host. Logs in on demand and solves a Cloudflare challenge with a real Chrome.      |
@@ -389,6 +416,7 @@ Store credentials with the `token` command:
 
 ```bash
 stream-recorder token save-bunkr <token>
+stream-recorder token save-fileditch <token>
 stream-recorder token save-pixeldrain <api-key>
 stream-recorder token save-goonbox <username> <password>
 ```

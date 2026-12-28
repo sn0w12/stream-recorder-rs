@@ -210,11 +210,21 @@ the matching table.
 | `before_recording` | Once per session, after the output path is chosen, before ffmpeg     | `recording.output_path`, `recording.playback_url`        |
 | `after_recording`  | After segments are combined, metadata is read, thumbnail is created  | `recording.file`, `recording.thumbnail`, duration, size  |
 | `before_upload`    | Before uploaders run                                                 | `uploads.video`, `uploads.image` with uploader names     |
-| `after_upload`     | After uploads, before the notification template is rendered          | `uploads.video`, `uploads.image` with URLs               |
+| `after_upload`     | After uploads, before the notification template is rendered          | `uploads.video`, `uploads.image` with URLs and response info |
 | `on_error`         | Pipeline, recording, post-processing, upload, or template failure    | `error.stage`, `error.message`, optional uploader/status |
 
 `before_recording` is the only hook that sees `playback_url`. It is a signed
 credential, so it is omitted everywhere else.
+
+After upload, each entry in `uploads.video` and `uploads.image` contains
+`uploader` and `urls`, plus `folder_id` when a destination folder was resolved.
+Uploader extras such as direct links, thumbnails, embed links, filenames, and
+IDs arrive as `extras` (an array of `{ label, kind, value, file, part }`) and
+as `extra_values` (a table mapping each label to an array of values across
+uploaded parts). When the service returns one, `raw_response` holds the
+response as a Lua table (or an array of tables for split uploads),
+`raw_responses` always holds the per-response array, and `parts` lists each
+uploaded part with its `file`, `urls`, `extras`, and optional `raw_response`.
 
 `on_error` receives a short summary, not the raw request or response. Raw
 details stay in the recorder logs and Discord error thread, so platform tokens

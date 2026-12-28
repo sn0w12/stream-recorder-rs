@@ -1,11 +1,11 @@
 use crate::{
     config::Config,
     stream::messages::send_program_error_webhook,
-    uploaders::{UploadError, Uploader, UploaderKindFilter, build_uploaders},
+    uploaders::{UploadError, UploadMap, Uploader, UploaderKindFilter, build_uploaders},
 };
 use anyhow::Result;
 use clap::Subcommand;
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tiny_table::{Cell, Column, ColumnWidth, Table};
 use tokio::time::sleep;
 use upio::UploaderEndpointConfig;
@@ -79,7 +79,7 @@ pub async fn handle_upload_command(file: String, uploader: Vec<String>) -> Resul
     let uploaders = build_uploaders(filter);
 
     let mut matched = false;
-    let mut upload_results: HashMap<String, Vec<String>> = HashMap::new();
+    let mut upload_results = UploadMap::new();
 
     for (up, up_config) in &uploaders {
         if !uploader.is_empty() && !uploader.iter().any(|n| up.name().eq_ignore_ascii_case(n)) {
@@ -109,10 +109,23 @@ pub async fn handle_upload_command(file: String, uploader: Vec<String>) -> Resul
     let mut upload_table = Table::with_columns(vec![
         Column::new("Uploader").max_width(0.2),
         Column::new("URLs").max_width(ColumnWidth::fill()),
+        Column::new("Extras").max_width(ColumnWidth::fill()),
     ]);
 
-    for (uploader, urls) in &upload_results {
-        upload_table.add_row(vec![Cell::new(uploader), Cell::new(urls.join(", "))]);
+    let mut rows: Vec<_> = upload_results.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+    for (uploader, record) in rows {
+        let extras = record
+            .extras()
+            .into_iter()
+            .map(|extra| format!("{}={}", extra.label, extra.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        upload_table.add_row(vec![
+            Cell::new(uploader),
+            Cell::new(record.urls.join(", ")),
+            Cell::new(extras),
+        ]);
     }
 
     upload_table.print();
@@ -134,7 +147,7 @@ pub async fn try_upload(
     uploader: &dyn Uploader,
     file_path: &str,
     config: &UploaderEndpointConfig,
-    upload_results: &mut HashMap<String, Vec<String>>,
+    upload_results: &mut UploadMap,
     max_retries: u32,
 ) -> Vec<UploadFailure> {
     // Token verification and capability discovery happen once per service, not
@@ -206,7 +219,7 @@ async fn try_upload_single(
     uploader: &dyn Uploader,
     file_path: &str,
     config: &UploaderEndpointConfig,
-    upload_results: &mut HashMap<String, Vec<String>>,
+    upload_results: &mut UploadMap,
     max_retries: u32,
 ) -> Option<UploadFailure> {
     let mut retry_count = 0;
@@ -218,7 +231,7 @@ async fn try_upload_single(
                     upload_results
                         .entry(uploader.name().to_string())
                         .or_default()
-                        .extend(result.urls);
+                        .push_result(file_path.to_string(), result);
                     if retry_count > 0 {
                         println!(
                             "{} upload succeeded on retry attempt {}",

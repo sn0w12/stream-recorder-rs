@@ -13,7 +13,7 @@ use crate::stream::messages::{
 };
 use crate::template::{TemplateValue, get_template_string, render_template_with_extensions};
 use crate::types::{DurationValue, FileSize};
-use crate::uploaders::{UploaderKindFilter, UploaderList, build_uploaders};
+use crate::uploaders::{UploadMap, UploaderKindFilter, UploaderList, build_uploaders};
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -379,22 +379,28 @@ async fn upload_with_stream(
     stream_info: &StreamInfo,
     output_path: &str,
     uploaders: &UploaderList,
-) -> (HashMap<String, Vec<String>>, Vec<UploadFailure>) {
+) -> (UploadMap, Vec<UploadFailure>) {
     let config = Config::get();
     let max_retries = config.get_max_upload_retries();
-    let mut upload_results = HashMap::new();
+    let mut upload_results = UploadMap::new();
     let mut failures = Vec::new();
 
     for (uploader, uploader_config) in uploaders {
         let mut uploader_settings = uploader_config.clone();
-        match uploader
+        let folder_id = match uploader
             .get_or_create_folder(&stream_info.username, uploader_config)
             .await
         {
-            Ok(Some(folder_id)) => uploader_settings.folder_id = Some(folder_id),
-            Ok(None) => {}
-            Err(_) => {}
-        }
+            Ok(Some(folder_id)) => {
+                uploader_settings.folder_id = Some(folder_id.clone());
+                Some(folder_id)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("{} folder resolution failed: {}", uploader.name(), error);
+                None
+            }
+        };
 
         failures.extend(
             try_upload(
@@ -406,19 +412,35 @@ async fn upload_with_stream(
             )
             .await,
         );
+        if let Some(record) = upload_results.get_mut(uploader.name()) {
+            record.folder_id = folder_id;
+        }
     }
 
     (upload_results, failures)
 }
 
-fn print_upload_results(upload_results: &HashMap<String, Vec<String>>) {
+fn print_upload_results(upload_results: &UploadMap) {
     let mut upload_table = Table::with_columns(vec![
         Column::new("Uploader").max_width(0.2),
         Column::new("URLs").max_width(ColumnWidth::fill()),
+        Column::new("Extras").max_width(ColumnWidth::fill()),
     ]);
 
-    for (uploader, urls) in upload_results {
-        upload_table.add_row(vec![Cell::new(uploader), Cell::new(urls.join(", "))]);
+    let mut rows: Vec<_> = upload_results.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+    for (uploader, record) in rows {
+        let extras = record
+            .extras()
+            .into_iter()
+            .map(|extra| format!("{}={}", extra.label, extra.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        upload_table.add_row(vec![
+            Cell::new(uploader),
+            Cell::new(record.urls.join(", ")),
+            Cell::new(extras),
+        ]);
     }
 
     upload_table.print();
@@ -427,8 +449,8 @@ fn print_upload_results(upload_results: &HashMap<String, Vec<String>>) {
 struct TemplateInfo {
     output_path: String,
     thumbnail_path: String,
-    upload_urls: HashMap<String, Vec<String>>,
-    thumbnail_upload_urls: HashMap<String, Vec<String>>,
+    upload_urls: UploadMap,
+    thumbnail_upload_urls: UploadMap,
     duration: DurationValue,
     file_size: FileSize,
 }
@@ -478,19 +500,8 @@ async fn send_template_notification(
         TemplateValue::String(template_info.file_size.to_string()),
     );
 
-    for (uploader, urls) in &template_info.thumbnail_upload_urls {
-        context.insert(
-            format!("{}_urls", uploader),
-            TemplateValue::Array(urls.clone()),
-        );
-    }
-
-    for (uploader, urls) in &template_info.upload_urls {
-        context.insert(
-            format!("{}_urls", uploader),
-            TemplateValue::Array(urls.clone()),
-        );
-    }
+    insert_upload_template_values(&mut context, &template_info.thumbnail_upload_urls);
+    insert_upload_template_values(&mut context, &template_info.upload_urls);
 
     let extension_values = store::template_values(session_id);
     let content = format!(
@@ -515,6 +526,62 @@ async fn send_template_notification(
             None,
         )
         .await;
+    }
+}
+
+fn insert_upload_template_values(
+    context: &mut HashMap<String, TemplateValue>,
+    uploads: &UploadMap,
+) {
+    for (uploader, record) in uploads {
+        context.insert(
+            format!("{}_urls", uploader),
+            TemplateValue::Array(record.urls.clone()),
+        );
+        if let Some(folder_id) = &record.folder_id {
+            context.insert(
+                format!("{}_folder_id", uploader),
+                TemplateValue::String(folder_id.clone()),
+            );
+        }
+        let raw_responses = record.raw_responses();
+        if !raw_responses.is_empty() {
+            context.insert(
+                format!("{}_raw_responses", uploader),
+                TemplateValue::Json(Value::Array(raw_responses)),
+            );
+            if let Some(raw_response) = record.raw_response_value() {
+                context.insert(
+                    format!("{}_raw_response", uploader),
+                    TemplateValue::Json(raw_response),
+                );
+            }
+        }
+        if !record.parts.is_empty() {
+            context.insert(
+                format!("{}_parts", uploader),
+                TemplateValue::Json(record.parts_value()),
+            );
+        }
+        if !record.extras().is_empty() {
+            context.insert(
+                format!("{}_extras", uploader),
+                TemplateValue::Json(record.extras_value()),
+            );
+        }
+        for label in record.extra_labels() {
+            if let Some(value) = record.extra_value(label) {
+                context.insert(
+                    format!("{}_{}", uploader, label),
+                    TemplateValue::String(value.to_string()),
+                );
+            }
+            let values = record.extra_values(label);
+            context.insert(
+                format!("{}_{}_values", uploader, label),
+                TemplateValue::Array(values.into_iter().map(str::to_string).collect()),
+            );
+        }
     }
 }
 
@@ -578,7 +645,13 @@ async fn handle_minimum_duration(
 
 #[cfg(test)]
 mod tests {
-    use super::{POSTPROCESS_LOCK, build_ffconcat_manifest, concat_video_files};
+    use super::{
+        POSTPROCESS_LOCK, build_ffconcat_manifest, concat_video_files,
+        insert_upload_template_values,
+    };
+    use crate::template::TemplateValue;
+    use crate::uploaders::{UploadMap, UploadRecord};
+    use upio::UploadResult;
 
     fn ffmpeg_is_available() -> bool {
         std::process::Command::new("ffmpeg")
@@ -729,5 +802,52 @@ mod tests {
             1,
             "post-processing lock must allow only one holder at a time"
         );
+    }
+
+    #[test]
+    fn upload_template_values_include_extras_and_first_values() {
+        let mut record = UploadRecord {
+            folder_id: Some("folder-1".to_string()),
+            ..Default::default()
+        };
+        record.push_result(
+            "clip.mp4".to_string(),
+            UploadResult::new("https://example.com/view")
+                .with_link("direct", "https://example.com/direct/1")
+                .with_text("file_id", "one")
+                .with_raw_response(serde_json::json!({"ok": true})),
+        );
+        record.push_result(
+            "clip.mp4".to_string(),
+            UploadResult::new("https://example.com/view-2")
+                .with_link("direct", "https://example.com/direct/2")
+                .with_text("file_id", "two"),
+        );
+        let mut uploads = UploadMap::new();
+        uploads.insert("pixeldrain".to_string(), record);
+
+        let mut context = std::collections::HashMap::new();
+        insert_upload_template_values(&mut context, &uploads);
+
+        assert!(matches!(
+            context.get("pixeldrain_direct"),
+            Some(TemplateValue::String(value)) if value == "https://example.com/direct/1"
+        ));
+        assert!(matches!(
+            context.get("pixeldrain_direct_values"),
+            Some(TemplateValue::Array(values)) if values.len() == 2
+        ));
+        assert!(matches!(
+            context.get("pixeldrain_file_id"),
+            Some(TemplateValue::String(value)) if value == "one"
+        ));
+        assert!(matches!(
+            context.get("pixeldrain_extras"),
+            Some(TemplateValue::Json(serde_json::Value::Array(extras))) if extras.len() == 4
+        ));
+        assert!(matches!(
+            context.get("pixeldrain_folder_id"),
+            Some(TemplateValue::String(value)) if value == "folder-1"
+        ));
     }
 }

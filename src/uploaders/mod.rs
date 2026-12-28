@@ -5,15 +5,175 @@
 //! they are told about the destination folder, and how their readiness is
 //! reported at startup.
 
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 use upio::registry::{UploaderId, build_uploader};
-use upio::{UploaderCapabilities, UploaderEndpointConfig};
+use upio::{
+    AuthRequirement, EndpointField, FieldRole, UploadExtra, UploadExtraKind, UploadResult,
+    UploaderCapabilities, UploaderEndpointConfig,
+};
 
-pub use upio::{UploadError, Uploader};
+pub use upio::{UpioError as UploadError, Uploader};
 
 use crate::{config::Config, utils};
 
 /// A service paired with the credentials it should be driven with.
 pub type UploaderList = Vec<(upio::BoxedUploader, UploaderEndpointConfig)>;
+
+/// Uploads grouped by service name.
+pub type UploadMap = HashMap<String, UploadRecord>;
+
+fn extra_kind_name(kind: UploadExtraKind) -> &'static str {
+    match kind {
+        UploadExtraKind::Url => "url",
+        UploadExtraKind::Text => "text",
+    }
+}
+
+fn extras_value(extras: &[UploadExtra]) -> Value {
+    Value::Array(
+        extras
+            .iter()
+            .map(|extra| {
+                let mut map = Map::new();
+                map.insert("label".to_string(), Value::String(extra.label.clone()));
+                map.insert(
+                    "kind".to_string(),
+                    Value::String(extra_kind_name(extra.kind).to_string()),
+                );
+                map.insert("value".to_string(), Value::String(extra.value.clone()));
+                Value::Object(map)
+            })
+            .collect(),
+    )
+}
+
+/// One file uploaded to a service, with the metadata the service returned.
+#[derive(Debug, Clone, Default)]
+pub struct UploadPart {
+    pub file: String,
+    pub urls: Vec<String>,
+    pub extras: Vec<UploadExtra>,
+    pub raw_response: Option<Value>,
+}
+
+/// Every upload part for one service, plus resolved folder information.
+#[derive(Debug, Clone, Default)]
+pub struct UploadRecord {
+    pub folder_id: Option<String>,
+    pub urls: Vec<String>,
+    pub parts: Vec<UploadPart>,
+}
+
+impl UploadRecord {
+    pub fn push_result(&mut self, file: String, result: UploadResult) {
+        let UploadResult {
+            urls,
+            extras,
+            raw_response,
+        } = result;
+        self.urls.extend(urls.clone());
+        self.parts.push(UploadPart {
+            file,
+            urls,
+            extras,
+            raw_response,
+        });
+    }
+
+    pub fn extras(&self) -> Vec<&UploadExtra> {
+        self.parts
+            .iter()
+            .flat_map(|part| part.extras.iter())
+            .collect()
+    }
+
+    pub fn extra_value(&self, label: &str) -> Option<&str> {
+        self.extra_values(label).into_iter().next()
+    }
+
+    pub fn extra_values(&self, label: &str) -> Vec<&str> {
+        self.extras()
+            .into_iter()
+            .filter(|extra| extra.label == label)
+            .map(|extra| extra.value.as_str())
+            .collect()
+    }
+
+    pub fn extra_labels(&self) -> Vec<&str> {
+        let mut labels = Vec::new();
+        for part in &self.parts {
+            for extra in &part.extras {
+                if !labels.contains(&extra.label.as_str()) {
+                    labels.push(extra.label.as_str());
+                }
+            }
+        }
+        labels
+    }
+
+    pub fn extras_value(&self) -> Value {
+        let mut values = Vec::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            for extra in &part.extras {
+                let mut map = Map::new();
+                map.insert("label".to_string(), Value::String(extra.label.clone()));
+                map.insert(
+                    "kind".to_string(),
+                    Value::String(extra_kind_name(extra.kind).to_string()),
+                );
+                map.insert("value".to_string(), Value::String(extra.value.clone()));
+                map.insert("file".to_string(), Value::String(part.file.clone()));
+                map.insert("part".to_string(), Value::from(index + 1));
+                values.push(Value::Object(map));
+            }
+        }
+        Value::Array(values)
+    }
+
+    pub fn raw_responses(&self) -> Vec<Value> {
+        self.parts
+            .iter()
+            .filter_map(|part| part.raw_response.clone())
+            .collect()
+    }
+
+    pub fn raw_response_value(&self) -> Option<Value> {
+        let responses = self.raw_responses();
+        match responses.len() {
+            0 => None,
+            1 => responses.into_iter().next(),
+            _ => Some(Value::Array(responses)),
+        }
+    }
+
+    pub fn parts_value(&self) -> Value {
+        Value::Array(
+            self.parts
+                .iter()
+                .map(|part| {
+                    let mut map = Map::new();
+                    map.insert("file".to_string(), Value::String(part.file.clone()));
+                    map.insert(
+                        "urls".to_string(),
+                        Value::Array(
+                            part.urls
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect::<Vec<_>>(),
+                        ),
+                    );
+                    map.insert("extras".to_string(), extras_value(&part.extras));
+                    if let Some(raw_response) = &part.raw_response {
+                        map.insert("raw_response".to_string(), raw_response.clone());
+                    }
+                    Value::Object(map)
+                })
+                .collect(),
+        )
+    }
+}
 
 /// Which pass of a recording session an upload belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,21 +197,18 @@ impl UploaderKindFilter {
     }
 }
 
-/// GoonBox signs in with an account rather than a token, so it needs two
-/// separate secrets. Every other service reads `<service>_token`, which is what
-/// makes this table-free.
 fn endpoint_config(id: UploaderId) -> UploaderEndpointConfig {
     let name = id.name();
-    let mut config = UploaderEndpointConfig {
-        token: utils::get_token_by_name(&format!("{name}_token")),
-        ..Default::default()
-    };
-
-    if name == UploaderId::Goonbox.name() {
-        config.username = utils::get_token_by_name(crate::consts::GOONBOX_USERNAME_KEY);
-        config.password = utils::get_token_by_name(crate::consts::GOONBOX_PASSWORD_KEY);
+    let mut config = UploaderEndpointConfig::default();
+    for field in id.def().fields {
+        if !field.role.is_credential() {
+            continue;
+        }
+        let key = format!("{}_{}", name, field.field.key());
+        if let Some(value) = utils::get_token_by_name(&key) {
+            field.field.set(&mut config, Some(value));
+        }
     }
-
     config
 }
 
@@ -101,20 +258,57 @@ pub fn uploader_statuses() -> Vec<(&'static str, UploaderStatus)> {
 }
 
 fn status_for(id: UploaderId, config: &UploaderEndpointConfig) -> UploaderStatus {
-    let has_token = config.token.is_some();
-    match id.name() {
-        "goonbox" => match (config.username.is_some(), config.password.is_some()) {
+    let def = id.def();
+    let has_account_fields = def.fields.iter().any(|field| {
+        field.role == FieldRole::UploadRequired
+            && matches!(
+                field.field,
+                EndpointField::Username | EndpointField::Password
+            )
+    });
+    if has_account_fields {
+        let has_username = config
+            .username
+            .as_deref()
+            .is_some_and(|username| !username.trim().is_empty());
+        let has_password = config
+            .password
+            .as_deref()
+            .is_some_and(|password| !password.trim().is_empty());
+        return match (has_username, has_password) {
             (true, true) => UploaderStatus::Ready("username and password configured".to_string()),
             (true, false) => UploaderStatus::MissingCredentials("password required".to_string()),
-            _ => UploaderStatus::MissingCredentials("username and password required".to_string()),
-        },
-        "gofile" | "filester" if has_token => UploaderStatus::Ready("token configured".to_string()),
-        "gofile" | "filester" => UploaderStatus::Ready("no token, public limits".to_string()),
-        _ if has_token => UploaderStatus::Ready("token configured".to_string()),
-        _ if id == UploaderId::Fileditch => {
-            UploaderStatus::Ready("no credentials required".to_string())
+            (false, true) => UploaderStatus::MissingCredentials("username required".to_string()),
+            (false, false) => {
+                UploaderStatus::MissingCredentials("username and password required".to_string())
+            }
+        };
+    }
+    if let Some(field) = def.missing_upload_credential(config) {
+        return UploaderStatus::MissingCredentials(format!(
+            "{} required",
+            field.label.to_lowercase()
+        ));
+    }
+    match def.auth_requirement() {
+        AuthRequirement::Required => UploaderStatus::Ready("token configured".to_string()),
+        AuthRequirement::Optional => {
+            let has_optional_token = def
+                .fields
+                .iter()
+                .filter(|field| field.role == FieldRole::UploadOptional)
+                .any(|field| field.field.is_set(config));
+            if has_optional_token {
+                return UploaderStatus::Ready("token configured".to_string());
+            }
+            let note = match id.name() {
+                "gofile" | "filester" => "no token, public limits",
+                "fileditch" => "no token, anonymous uploads",
+                _ => "no token, optional features limited",
+            };
+            UploaderStatus::Ready(note.to_string())
         }
-        _ => UploaderStatus::MissingCredentials("token required".to_string()),
+        AuthRequirement::None => UploaderStatus::Ready("no credentials required".to_string()),
     }
 }
 
@@ -123,10 +317,14 @@ mod tests {
     use super::*;
     use upio::registry::UploaderId;
 
+    fn uploader_id(name: &str) -> UploaderId {
+        UploaderId::from_name(name).expect("test uploader should exist")
+    }
+
     #[test]
     fn image_only_services_serve_the_thumbnail_pass() {
-        let goonbox = UploaderId::Goonbox.capabilities();
-        let bunkr = UploaderId::Bunkr.capabilities();
+        let goonbox = uploader_id("goonbox").capabilities();
+        let bunkr = uploader_id("bunkr").capabilities();
 
         assert!(UploaderKindFilter::Image.accepts(goonbox));
         assert!(!UploaderKindFilter::Image.accepts(bunkr));
@@ -134,8 +332,8 @@ mod tests {
 
     #[test]
     fn video_pass_excludes_image_only_services() {
-        let goonbox = UploaderId::Goonbox.capabilities();
-        let bunkr = UploaderId::Bunkr.capabilities();
+        let goonbox = uploader_id("goonbox").capabilities();
+        let bunkr = uploader_id("bunkr").capabilities();
 
         assert!(UploaderKindFilter::Video.accepts(bunkr));
         assert!(!UploaderKindFilter::Video.accepts(goonbox));
@@ -166,11 +364,11 @@ mod tests {
     fn a_service_missing_its_token_is_reported_as_unconfigured() {
         let config = UploaderEndpointConfig::default();
         assert!(matches!(
-            status_for(UploaderId::Bunkr, &config),
+            status_for(uploader_id("bunkr"), &config),
             UploaderStatus::MissingCredentials(_)
         ));
         assert!(matches!(
-            status_for(UploaderId::Fileditch, &config),
+            status_for(uploader_id("fileditch"), &config),
             UploaderStatus::Ready(_)
         ));
     }
@@ -179,7 +377,7 @@ mod tests {
     fn an_optional_token_upgrade_changes_the_reported_note() {
         let anonymous = UploaderEndpointConfig::default();
         assert!(matches!(
-            status_for(UploaderId::Gofile, &anonymous),
+            status_for(uploader_id("gofile"), &anonymous),
             UploaderStatus::Ready(note) if note.contains("public limits")
         ));
 
@@ -188,7 +386,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            status_for(UploaderId::Gofile, &authenticated),
+            status_for(uploader_id("gofile"), &authenticated),
             UploaderStatus::Ready(note) if note.contains("token configured")
         ));
     }
@@ -200,7 +398,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            status_for(UploaderId::Goonbox, &only_username),
+            status_for(uploader_id("goonbox"), &only_username),
             UploaderStatus::MissingCredentials(note) if note.contains("password")
         ));
 
@@ -210,9 +408,55 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            status_for(UploaderId::Goonbox, &complete),
+            status_for(uploader_id("goonbox"), &complete),
             UploaderStatus::Ready(_)
         ));
+    }
+
+    #[test]
+    fn upload_records_keep_part_urls_extras_and_raw_responses() {
+        let mut record = UploadRecord::default();
+        record.push_result(
+            "part1.mp4".to_string(),
+            UploadResult::new("https://example.com/1")
+                .with_link("direct", "https://example.com/direct/1")
+                .with_text("file_id", "one")
+                .with_raw_response(serde_json::json!({"id": "one"})),
+        );
+        record.push_result(
+            "part2.mp4".to_string(),
+            UploadResult::new("https://example.com/2")
+                .with_link("direct", "https://example.com/direct/2")
+                .with_text("file_id", "two")
+                .with_raw_response(serde_json::json!({"id": "two"})),
+        );
+
+        assert_eq!(
+            record.urls,
+            vec!["https://example.com/1", "https://example.com/2"]
+        );
+        assert_eq!(record.raw_responses().len(), 2);
+        assert_eq!(
+            record.parts_value()[0]["raw_response"]["id"],
+            serde_json::json!("one")
+        );
+        assert_eq!(
+            record.extra_value("direct"),
+            Some("https://example.com/direct/1")
+        );
+        assert_eq!(
+            record.extra_values("direct"),
+            vec![
+                "https://example.com/direct/1",
+                "https://example.com/direct/2"
+            ]
+        );
+        assert_eq!(record.extra_values("file_id"), vec!["one", "two"]);
+        assert_eq!(record.extra_labels(), vec!["direct", "file_id"]);
+        assert_eq!(
+            record.parts_value()[0]["extras"][0]["label"],
+            serde_json::json!("direct")
+        );
     }
 
     #[test]
