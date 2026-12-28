@@ -5,14 +5,28 @@ use crate::stream::monitor::monitor_stream;
 use crate::utils::split_monitor_reference;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
+
+const MONITOR_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+enum MonitorFailure {
+    Retryable(Instant),
+    Permanent,
+}
+
+enum SpawnOutcome {
+    Started(JoinHandle<()>),
+    RetryableFailure,
+    PermanentFailure,
+}
 
 pub struct MonitorSupervisor {
     platforms: Vec<PlatformConfig>,
     cli_token: Option<String>,
     active_monitors: HashMap<String, JoinHandle<()>>,
+    failed_monitors: HashMap<String, MonitorFailure>,
     last_monitors: Vec<String>,
 }
 
@@ -22,6 +36,7 @@ impl MonitorSupervisor {
             platforms,
             cli_token,
             active_monitors: HashMap::new(),
+            failed_monitors: HashMap::new(),
             last_monitors: Vec::new(),
         }
     }
@@ -54,7 +69,22 @@ impl MonitorSupervisor {
         match Config::reload() {
             Ok(config) => {
                 let monitors = config.get_monitors();
-                if monitors != self.last_monitors
+                let now = Instant::now();
+                let monitor_exited = self
+                    .active_monitors
+                    .iter()
+                    .any(|(monitor, handle)| monitors.contains(monitor) && handle.is_finished());
+                let retry_due = monitors.iter().any(|monitor| {
+                    if self.active_monitors.contains_key(monitor) {
+                        return false;
+                    }
+                    match self.failed_monitors.get(monitor) {
+                        Some(MonitorFailure::Permanent) => false,
+                        Some(MonitorFailure::Retryable(retry_at)) => now >= *retry_at,
+                        None => true,
+                    }
+                });
+                if (monitors != self.last_monitors || monitor_exited || retry_due)
                     && let Err(error) = self.reconcile(monitors).await
                 {
                     eprintln!("Error updating monitored users: {}", error);
@@ -88,21 +118,45 @@ impl MonitorSupervisor {
 
         let active_keys: Vec<String> = self.active_monitors.keys().cloned().collect();
         for monitor in active_keys {
-            if !desired_set.contains(&monitor)
+            let exited = self
+                .active_monitors
+                .get(&monitor)
+                .is_some_and(|handle| handle.is_finished());
+            if (!desired_set.contains(&monitor) || exited)
                 && let Some(handle) = self.active_monitors.remove(&monitor)
             {
                 handle.abort();
             }
         }
+        self.failed_monitors
+            .retain(|monitor, _| desired_set.contains(monitor));
 
         let spawn_delay = Config::get().get_monitor_spawn_delay();
         for monitor in &desired_monitors {
             if self.active_monitors.contains_key(monitor) {
                 continue;
             }
+            match self.failed_monitors.get(monitor) {
+                Some(MonitorFailure::Permanent) => continue,
+                Some(MonitorFailure::Retryable(retry_at)) if Instant::now() < *retry_at => continue,
+                _ => {}
+            }
 
-            if let Some(handle) = self.spawn_monitor_task(monitor).await {
-                self.active_monitors.insert(monitor.clone(), handle);
+            match self.spawn_monitor_task(monitor).await {
+                SpawnOutcome::Started(handle) => {
+                    self.failed_monitors.remove(monitor);
+                    self.active_monitors.insert(monitor.clone(), handle);
+                }
+                SpawnOutcome::RetryableFailure => {
+                    self.failed_monitors.insert(
+                        monitor.clone(),
+                        MonitorFailure::Retryable(Instant::now() + MONITOR_RETRY_DELAY),
+                    );
+                }
+                SpawnOutcome::PermanentFailure => {
+                    self.failed_monitors
+                        .insert(monitor.clone(), MonitorFailure::Permanent);
+                }
             }
 
             sleep(spawn_delay).await;
@@ -112,7 +166,7 @@ impl MonitorSupervisor {
         Ok(())
     }
 
-    async fn spawn_monitor_task(&self, monitor: &str) -> Option<JoinHandle<()>> {
+    async fn spawn_monitor_task(&self, monitor: &str) -> SpawnOutcome {
         let (platform_id, username) = match split_monitor_reference(monitor) {
             Ok(pair) => pair,
             Err(_) => {
@@ -126,7 +180,7 @@ impl MonitorSupervisor {
                     ),
                 )
                 .await;
-                return None;
+                return SpawnOutcome::PermanentFailure;
             }
         };
 
@@ -144,7 +198,7 @@ impl MonitorSupervisor {
                     &format!("Monitor `{monitor}` references unknown platform `{platform_id}`."),
                 )
                 .await;
-                return None;
+                return SpawnOutcome::PermanentFailure;
             }
         };
 
@@ -164,7 +218,7 @@ impl MonitorSupervisor {
                     ),
                 )
                 .await;
-                return None;
+                return SpawnOutcome::RetryableFailure;
             }
         };
 
@@ -173,7 +227,7 @@ impl MonitorSupervisor {
             monitor_stream(&username, &platform, &token).await;
         });
 
-        Some(handle)
+        SpawnOutcome::Started(handle)
     }
 
     fn resolve_token(&self, platform: &PlatformConfig) -> Result<String> {

@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::sleep;
 
+const PLATFORM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PLATFORM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 pub struct PipelineDebugLiveCheck {
     pub config: Value,
@@ -160,8 +163,8 @@ async fn fetch_endpoint(
         };
         let status = response.status();
         if status == 429 {
-            if retry_count >= max_retries {
-                return Err("429 status after max retries".into());
+            if has_fallback || retry_count >= max_retries {
+                return Err(format!("HTTP 429 on {full_url}").into());
             }
             retry_count += 1;
             let retry_after = response
@@ -178,7 +181,9 @@ async fn fetch_endpoint(
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             let trimmed = body.chars().take(500).collect::<String>();
-            if has_fallback || retry_count >= max_retries {
+            let retryable =
+                status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT;
+            if has_fallback || !retryable || retry_count >= max_retries {
                 return Err(format!("HTTP {status} on {full_url}: {trimmed}").into());
             }
             retry_count += 1;
@@ -187,8 +192,18 @@ async fn fetch_endpoint(
             continue;
         }
 
-        let json: Value = response.json().await?;
-        return Ok(json);
+        match response.json::<Value>().await {
+            Ok(json) => return Ok(json),
+            Err(error) => {
+                if has_fallback || retry_count >= max_retries {
+                    return Err(format!("Invalid JSON from {full_url}: {error}").into());
+                }
+                retry_count += 1;
+                sleep(Duration::from_secs_f64(delay)).await;
+                delay *= 2.0;
+                continue;
+            }
+        }
     }
 }
 
@@ -209,7 +224,11 @@ pub async fn fetch_with_platform(
     vars.insert("token".to_string(), token.to_string());
 
     let headers = build_headers(platform, &vars);
-    let client = Client::builder().default_headers(headers).build()?;
+    let client = Client::builder()
+        .default_headers(headers)
+        .timeout(PLATFORM_REQUEST_TIMEOUT)
+        .connect_timeout(PLATFORM_CONNECT_TIMEOUT)
+        .build()?;
 
     let urls = endpoint_urls(url, platform);
     let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
@@ -229,7 +248,8 @@ pub async fn fetch_with_platform(
 ///
 /// Steps are run in sequence. The variable map starts with `username` and
 /// grows with each step's `extract` entries. `{variable}` placeholders in
-/// endpoint templates are substituted before each request is made.
+/// endpoint templates are substituted before each request is made. An endpoint
+/// that still contains a placeholder after substitution is an error.
 ///
 /// If a step's `live_check` condition fails against the response JSON the
 /// function returns [`PipelineOutcome::Offline`] immediately. If all steps
@@ -270,6 +290,14 @@ async fn run_pipeline_internal(
     for (index, step) in platform.steps.iter().enumerate() {
         // Substitute all known variables into the endpoint template.
         let endpoint = substitute_variables(&step.endpoint, &vars);
+        if endpoint.contains('{') || endpoint.contains('}') {
+            return Err(format!(
+                "Step {} endpoint contains an unresolved variable after substitution: {}",
+                index + 1,
+                endpoint
+            )
+            .into());
+        }
 
         let data = fetch_with_platform(&endpoint, platform, token, 5, 1.0).await?;
         let live_check_debug = step
@@ -321,10 +349,11 @@ async fn run_pipeline_internal(
             });
         }
 
-        // Delay between steps if configured
-        let delay = Config::get().get_step_delay();
-        if !delay.is_zero() {
-            sleep(delay).await;
+        if index + 1 < platform.steps.len() {
+            let delay = Config::get().get_step_delay();
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
         }
     }
 
@@ -344,6 +373,9 @@ async fn run_pipeline_internal(
 /// arrays, booleans, and null (which are not useful as template variables).
 fn json_value_to_string(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            return None;
+        }
         return Some(s.to_string());
     }
     if v.is_number() {
@@ -527,6 +559,45 @@ mod tests {
             resolve_extract_value("data.playback_url", &data, &vars),
             None
         );
+    }
+
+    #[test]
+    fn test_json_value_to_string_rejects_empty_string() {
+        assert_eq!(json_value_to_string(&serde_json::json!("")), None);
+        assert_eq!(json_value_to_string(&serde_json::json!("   ")), None);
+        assert_eq!(
+            json_value_to_string(&serde_json::json!("value")),
+            Some("value".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_pipeline_rejects_unresolved_endpoint_placeholder() {
+        let platform = PlatformConfig {
+            id: "p5".to_string(),
+            name: "P5".to_string(),
+            icon: None,
+            base_url: "https://example.com/api/".to_string(),
+            fallback_base_urls: None,
+            token_name: None,
+            headers: HashMap::new(),
+            steps: vec![PipelineStep {
+                endpoint: "streams/{missing_id}".to_string(),
+                live_check: None,
+                extract: HashMap::new(),
+            }],
+            source_url: None,
+            version: "1.0.0".to_string(),
+            stream_recorder_version: None,
+            title_clean_regex: None,
+        };
+
+        let error = run_pipeline("alice", &platform, "token")
+            .await
+            .expect_err("unresolved placeholder should fail before making a request")
+            .to_string();
+        assert!(error.contains("unresolved variable"), "got: {error}");
+        assert!(error.contains("missing_id"), "got: {error}");
     }
 
     #[test]

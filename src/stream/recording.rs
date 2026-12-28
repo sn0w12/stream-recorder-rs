@@ -122,6 +122,13 @@ pub async fn record_segment(
 
     add_pending(std::slice::from_ref(&output_path));
 
+    let ffmpeg_args = build_recording_args(stream_info, &output_path).await;
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command.args(&ffmpeg_args);
+    let recorder = StreamRecorder::new(&mut command).await.inspect_err(|_| {
+        remove_pending(std::slice::from_ref(&output_path));
+    })?;
+
     if !is_continuation {
         let config = Config::get();
         let webhook_url = config.get_discord_webhook_url();
@@ -131,12 +138,6 @@ pub async fn record_segment(
         }
     }
 
-    let ffmpeg_args = build_recording_args(stream_info, &output_path).await;
-    let mut command = tokio::process::Command::new("ffmpeg");
-    command.args(&ffmpeg_args);
-    let recorder = StreamRecorder::new(&mut command).await.inspect_err(|_| {
-        remove_pending(std::slice::from_ref(&output_path));
-    })?;
     let wait_result =
         if let Some(refresh_interval) = Config::get().get_stream_metadata_refresh_interval() {
             recorder

@@ -162,7 +162,9 @@ That means you can do this:
 - Step 2: use `streams/{stream_id}/playback` to get the real playback URL.
 
 The initial variable map always includes at least `username` and, when
-available, `token`.
+available, `token`. If a step endpoint still contains an unresolved `{variable}`
+after substitution, the pipeline stops with an error instead of sending a request
+to the literal template.
 
 ### Extract Paths
 
@@ -225,7 +227,7 @@ Examples:
 ```
 
 Use `equals` when the API returns an explicit status value. Use the string form
-when you only care that a path exists and is not null.
+when you only care that a path exists and is not null or an empty string.
 
 ## Title Cleaning
 

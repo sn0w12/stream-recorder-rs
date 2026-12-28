@@ -223,8 +223,12 @@ impl WebhookClient {
     /// Create a new client from a full Discord webhook URL.
     /// Example: "https://discord.com/api/webhooks/123456/abc-def"
     pub fn new(webhook_url: &str) -> Self {
+        let http = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            http: Client::new(),
+            http,
             base_url: if webhook_url.trim().is_empty() {
                 None
             } else {

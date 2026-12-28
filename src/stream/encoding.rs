@@ -1,5 +1,23 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
+
+static HW_ENCODER_PROBE_RESULTS: LazyLock<Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_encoder_probe(codec: &str) -> Option<bool> {
+    HW_ENCODER_PROBE_RESULTS
+        .lock()
+        .ok()
+        .and_then(|results| results.get(codec).copied())
+}
+
+fn store_encoder_probe(codec: &str, works: bool) {
+    if let Ok(mut results) = HW_ENCODER_PROBE_RESULTS.lock() {
+        results.insert(codec.to_string(), works);
+    }
+}
 
 /// Selects how video is encoded during recording.
 #[derive(Clone, Debug)]
@@ -350,10 +368,16 @@ pub async fn detect_best_hw_encoder(encoding: &VideoEncoding) -> Option<(String,
             continue; // not present in this ffmpeg build
         }
 
-        // runtime verification — some encoders are listed but not usable at runtime
-        match verify_hw_encoder(&profile).await {
-            Ok(()) => return Some((profile.codec, profile.options)),
-            Err(_reason) => continue,
+        let works = match cached_encoder_probe(&profile.codec) {
+            Some(works) => works,
+            None => {
+                let works = verify_hw_encoder(&profile).await.is_ok();
+                store_encoder_probe(&profile.codec, works);
+                works
+            }
+        };
+        if works {
+            return Some((profile.codec, profile.options));
         }
     }
 

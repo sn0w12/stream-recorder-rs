@@ -121,7 +121,9 @@ impl LiveCheck {
     /// Returns true when the response JSON satisfies the live-check condition.
     pub fn matches(&self, value: &Value) -> bool {
         match self {
-            Self::Path(path) => extract_json_value(value, path).is_some(),
+            Self::Path(path) => extract_json_value(value, path).is_some_and(|value| {
+                !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty())
+            }),
             Self::Condition(condition) => condition.matches(value),
         }
     }
@@ -1373,6 +1375,13 @@ mod tests {
         let live_check = LiveCheck::Path("data.is_live".to_string());
         let value = json!({"data": {"is_live": true}});
         assert!(live_check.matches(&value));
+    }
+
+    #[test]
+    fn test_live_check_path_rejects_empty_string() {
+        let live_check = LiveCheck::Path("data.playback_url".to_string());
+        let value = json!({"data": {"playback_url": "   "}});
+        assert!(!live_check.matches(&value));
     }
 
     #[test]
