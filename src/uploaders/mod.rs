@@ -181,6 +181,7 @@ pub enum UploaderKindFilter {
     All,
     Video,
     Image,
+    ImageCapable,
 }
 
 impl UploaderKindFilter {
@@ -193,6 +194,7 @@ impl UploaderKindFilter {
             // `<service>_urls` template key, so the second pass would silently
             // replace the first pass's URLs instead of adding to them.
             Self::Image => capabilities.image && !capabilities.video,
+            Self::ImageCapable => capabilities.image,
         }
     }
 }
@@ -328,6 +330,15 @@ mod tests {
 
         assert!(UploaderKindFilter::Image.accepts(goonbox));
         assert!(!UploaderKindFilter::Image.accepts(bunkr));
+    }
+
+    #[test]
+    fn standalone_image_uploads_include_image_capable_services() {
+        let goonbox = uploader_id("goonbox").capabilities();
+        let bunkr = uploader_id("bunkr").capabilities();
+
+        assert!(UploaderKindFilter::ImageCapable.accepts(goonbox));
+        assert!(UploaderKindFilter::ImageCapable.accepts(bunkr));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use semver::Version;
 use serde::Deserialize;
 
 const CRATES_IO_VERSIONS_URL: &str =
-    "https://crates.io/api/v1/crates/stream-recorder/versions?per_page=1&sort=date";
+    "https://crates.io/api/v1/crates/stream-recorder/versions?per_page=20&sort=date";
 
 #[derive(Debug, Clone, Deserialize)]
 struct CargoVersionResponse {
@@ -14,6 +14,8 @@ struct CargoVersionResponse {
 #[derive(Debug, Clone, Deserialize)]
 struct CargoVersion {
     num: String,
+    #[serde(default)]
+    yanked: bool,
 }
 
 fn parse_latest_version(response_body: &str) -> Result<Version> {
@@ -22,10 +24,16 @@ fn parse_latest_version(response_body: &str) -> Result<Version> {
 
     let latest = response
         .versions
-        .first()
+        .iter()
+        .filter(|version| !version.yanked)
+        .find_map(|version| {
+            Version::parse(&version.num)
+                .ok()
+                .filter(|v| v.pre.is_empty())
+        })
         .context("no versions found for stream-recorder")?;
 
-    Version::parse(&latest.num).context("crates.io returned an invalid version")
+    Ok(latest)
 }
 
 async fn get_latest_version() -> Result<Version> {
@@ -121,6 +129,19 @@ mod tests {
         let version = parse_latest_version(response).expect("response should parse");
 
         assert_eq!(version, Version::new(0, 1, 3));
+    }
+
+    #[test]
+    fn skips_yanked_and_prerelease_versions() {
+        let response = r#"{"versions":[
+            {"num":"0.3.0","yanked":true},
+            {"num":"0.2.2-beta.1","yanked":false},
+            {"num":"0.2.1","yanked":false}
+        ]}"#;
+        assert_eq!(
+            parse_latest_version(response).unwrap(),
+            Version::new(0, 2, 1)
+        );
     }
 
     #[test]

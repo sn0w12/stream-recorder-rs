@@ -79,13 +79,14 @@ pub fn handle_token_command(action: TokenAction) -> Result<()> {
 }
 
 fn get_token_info_for_platform(platform_id: &str) -> Result<(String, String)> {
-    let platforms = PlatformConfig::load_all()?;
-    let platform = PlatformConfig::find_by_id(&platforms, platform_id).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Unknown platform '{}'. Check your platforms directory.",
-            platform_id
-        )
-    })?;
+    let platforms = PlatformConfig::load_report()?;
+    let platform =
+        PlatformConfig::find_by_id(&platforms.platforms, platform_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unknown platform '{}'. Check your platforms directory.",
+                platform_id
+            )
+        })?;
     let token_name = platform
         .token_name
         .as_deref()

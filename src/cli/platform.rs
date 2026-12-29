@@ -130,6 +130,12 @@ pub async fn handle_platform_command(action: PlatformAction) -> Result<()> {
         PlatformAction::Search { query, page } => {
             let client = Client::new();
             let page = page.unwrap_or(1);
+            if page == 0 {
+                return Err(anyhow::anyhow!("Page must be at least 1"));
+            }
+            let offset = (page - 1)
+                .checked_mul(10)
+                .ok_or_else(|| anyhow::anyhow!("Page number is too large"))?;
             let q = if let Some(ref qs) = query {
                 format!(
                     "{} topic:stream-recorder-rs-platform in:name,description",
@@ -159,7 +165,9 @@ pub async fn handle_platform_command(action: PlatformAction) -> Result<()> {
             }
 
             let body: RepoSearchResponse = resp.json().await?;
-            let max_number_width = ((page - 1) * 10 + body.items.len() as u32)
+            let max_number_width = offset
+                .checked_add(body.items.len() as u32)
+                .ok_or_else(|| anyhow::anyhow!("Page number is too large"))?
                 .to_string()
                 .len()
                 .max(3); // at least width for "No."

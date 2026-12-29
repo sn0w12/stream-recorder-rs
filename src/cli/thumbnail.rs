@@ -16,7 +16,7 @@ pub enum ThumbnailAction {
         /// Size of the generated thumbnail (WIDTHxHEIGHT)
         #[arg(short, long)]
         size: Option<String>,
-        /// Grid layout for the thumbnail (ROWSxCOLUMNS)
+        /// Grid layout for the thumbnail (COLSxROWS)
         #[arg(short, long)]
         grid: Option<String>,
     },
@@ -39,6 +39,21 @@ pub async fn handle_thumbnail_action(action: ThumbnailAction) -> anyhow::Result<
             };
             let size_str = size.unwrap_or_else(|| config.get_thumbnail_size());
             let grid_str = grid.unwrap_or_else(|| config.get_thumbnail_grid());
+            let Some((width, height)) =
+                crate::stream::postprocess::thumb::parse_thumbnail_string(&size_str)
+            else {
+                return Err(anyhow::anyhow!("Invalid thumbnail size '{}'", size_str));
+            };
+            let Some((cols, rows)) =
+                crate::stream::postprocess::thumb::parse_thumbnail_string(&grid_str)
+            else {
+                return Err(anyhow::anyhow!("Invalid thumbnail grid '{}'", grid_str));
+            };
+            if width == 0 || height == 0 || cols == 0 || rows == 0 {
+                return Err(anyhow::anyhow!(
+                    "Thumbnail size and grid values must be greater than zero"
+                ));
+            }
 
             create_video_thumbnail_grid(&video_path, &output_path, &size_str, &grid_str).await?;
         }

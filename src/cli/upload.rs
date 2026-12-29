@@ -53,7 +53,7 @@ fn guess_uploader_kind(file: &str) -> UploaderKindFilter {
         Some(
             "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "svg" | "ico"
             | "heic" | "heif" | "avif",
-        ) => UploaderKindFilter::Image,
+        ) => UploaderKindFilter::ImageCapable,
         Some(
             "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" | "wmv" | "m4v" | "3gp" | "mpg" | "mpeg"
             | "ts" | "mts" | "ogv",
@@ -80,20 +80,23 @@ pub async fn handle_upload_command(file: String, uploader: Vec<String>) -> Resul
 
     let mut matched = false;
     let mut upload_results = UploadMap::new();
+    let mut failures = Vec::new();
 
     for (up, up_config) in &uploaders {
         if !uploader.is_empty() && !uploader.iter().any(|n| up.name().eq_ignore_ascii_case(n)) {
             continue;
         }
         matched = true;
-        let _ = try_upload(
-            up.as_ref(),
-            &file,
-            up_config,
-            &mut upload_results,
-            max_retries,
-        )
-        .await;
+        failures.extend(
+            try_upload(
+                up.as_ref(),
+                &file,
+                up_config,
+                &mut upload_results,
+                max_retries,
+            )
+            .await,
+        );
     }
 
     if !matched {
@@ -129,6 +132,20 @@ pub async fn handle_upload_command(file: String, uploader: Vec<String>) -> Resul
     }
 
     upload_table.print();
+
+    if !failures.is_empty() {
+        let summary = failures
+            .iter()
+            .map(|failure| format!("{} ({})", failure.uploader, failure.file))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(anyhow::anyhow!(
+            "{} upload(s) failed: {}",
+            failures.len(),
+            summary
+        ));
+    }
+
     Ok(())
 }
 
