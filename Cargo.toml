@@ -32,7 +32,7 @@ paste = "1.0"
 apto = { path = "crates/apto" }
 semver = "1.0"
 handlebars = "6.4.0"
-upio = { git = "https://github.com/sn0w12/upio", rev = "0610be8c57ee5c42b8ceef9216c622d4c88903f6" }
+upio = { git = "https://github.com/sn0w12/upio", rev = "bc857b4f0800afa2d94e26d2aa44b7a387afea55" }
 tiny-table = { version = "0.2.2" }
 keyring-core = "1.0"
 mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
