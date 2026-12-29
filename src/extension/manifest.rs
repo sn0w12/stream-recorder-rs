@@ -316,6 +316,14 @@ impl ExtensionManifest {
                 main_path
             ));
         }
+        let canonical_dir = fs::canonicalize(dir)?;
+        let canonical_main = fs::canonicalize(&main_path)?;
+        if !canonical_main.starts_with(&canonical_dir) {
+            return Err(anyhow::anyhow!(
+                "Extension config {:?}: main script must stay inside the extension directory",
+                manifest_path
+            ));
+        }
         let len = fs::metadata(&main_path)?.len();
         if len > MAX_SCRIPT_BYTES {
             return Err(anyhow::anyhow!(

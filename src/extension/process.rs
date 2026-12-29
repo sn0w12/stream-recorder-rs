@@ -2,6 +2,7 @@ use command_group::{CommandGroup, GroupChild};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,20 @@ pub struct ProcessOutput {
 fn spawn_reader<R: Read + Send + 'static>(
     reader: R,
     cap: usize,
-) -> thread::JoinHandle<(Vec<u8>, bool)> {
-    thread::spawn(move || read_capped(reader, cap))
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(read_capped(reader, cap));
+    });
+    receiver
+}
+
+fn collect_reader(
+    receiver: mpsc::Receiver<(Vec<u8>, bool)>,
+    deadline: Instant,
+) -> Option<(Vec<u8>, bool)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    receiver.recv_timeout(remaining).ok()
 }
 
 fn read_capped(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
@@ -86,7 +99,11 @@ fn poll_child(
         match child.try_wait() {
             Ok(Some(status)) => return Ok(Some(status)),
             Ok(None) => {}
-            Err(error) => return Err(format!("failed to wait for process: {}", error)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to wait for process: {}", error));
+            }
         }
 
         if Instant::now() >= deadline {
@@ -176,22 +193,25 @@ pub fn execute(request: ProcessRequest) -> Result<ProcessOutput, String> {
 
     let deadline = Instant::now() + Duration::from_millis(request.timeout_ms.max(1));
     let status = poll_child(&mut child, deadline)?;
-    let timed_out = status.is_none();
+    let child_timed_out = status.is_none();
 
     if let Some(writer) = stdin_writer {
         let _ = writer.join();
     }
 
-    let (stdout, stdout_truncated) = stdout_reader
-        .join()
-        .map_err(|_| "stdout reader panicked".to_string())?;
-    let (stderr, stderr_truncated) = stderr_reader
-        .join()
-        .map_err(|_| "stderr reader panicked".to_string())?;
+    let stdout_result = collect_reader(stdout_reader, deadline);
+    let stderr_result = collect_reader(stderr_reader, deadline);
+    let drain_timed_out = stdout_result.is_none() || stderr_result.is_none();
+    if drain_timed_out {
+        let _ = child.kill();
+    }
+    let (stdout, stdout_truncated) = stdout_result.unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_result.unwrap_or_default();
+    let timed_out = child_timed_out || drain_timed_out;
 
     let (status, success) = match status {
-        Some(status) => (status.code().unwrap_or(-1), status.success()),
-        None => (-1, false),
+        Some(status) if !timed_out => (status.code().unwrap_or(-1), status.success()),
+        _ => (-1, false),
     };
 
     Ok(ProcessOutput {
@@ -238,6 +258,25 @@ mod tests {
 
         assert!(output.success);
         assert!(String::from_utf8_lossy(&output.stdout).contains("hello"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_covers_background_pipe_holders() {
+        let started = Instant::now();
+        let output = execute(ProcessRequest {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 5 &".to_string()],
+            stdin: None,
+            timeout_ms: 100,
+            max_output_bytes: 1024,
+            cwd: None,
+            env: Vec::new(),
+        })
+        .expect("command should start");
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(output.timed_out);
     }
 
     #[test]

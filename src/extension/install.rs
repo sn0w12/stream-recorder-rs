@@ -13,61 +13,87 @@ const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn resolve_manifest_url(url: &str) -> Result<String> {
-    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("Extension URL must not be empty"));
     }
 
-    if let Some(index) = trimmed.find("github.com/") {
-        let path = &trimmed[index + "github.com/".len()..];
-        let segments: Vec<&str> = path.split('/').collect();
-        if segments.len() >= 2 && !segments[0].is_empty() && !segments[1].is_empty() {
-            let owner = segments[0];
-            let repo = segments[1];
-            if segments.len() == 2 {
-                return Ok(format!(
-                    "https://raw.githubusercontent.com/{}/{}/HEAD/extension.json",
-                    owner, repo
-                ));
-            }
-            if segments[2] == "tree" && segments.len() >= 4 {
-                let branch = segments[3];
-                let subpath = segments[4..].join("/");
-                let base = if subpath.is_empty() {
-                    format!(
-                        "https://raw.githubusercontent.com/{}/{}/{}",
-                        owner, repo, branch
-                    )
-                } else {
-                    format!(
-                        "https://raw.githubusercontent.com/{}/{}/{}/{}",
-                        owner, repo, branch, subpath
-                    )
-                };
-                return Ok(format!("{}/extension.json", base.trim_end_matches('/')));
-            }
-            if segments[2] == "blob" && segments.len() >= 4 {
-                let branch = segments[3];
-                let file = segments[4..].join("/");
-                return Ok(format!(
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Err(anyhow::anyhow!(
+            "Extension URL must be a JSON URL or a GitHub repository/tree URL, got '{}'",
+            url
+        ));
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow::anyhow!(
+            "Extension URL must be a JSON URL or a GitHub repository/tree URL, got '{}'",
+            url
+        ));
+    }
+
+    let host = parsed.host_str().unwrap_or_default();
+    if host == "github.com" || host == "www.github.com" {
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(resolved) = github_manifest_url(&segments) {
+            return Ok(resolved);
+        }
+    }
+
+    let path = parsed.path().trim_end_matches('/');
+    if path.ends_with(".json") {
+        return Ok(trimmed.to_string());
+    }
+
+    let mut resolved = parsed;
+    let directory = resolved.path().trim_end_matches('/').to_string();
+    resolved.set_path(&format!("{}/extension.json", directory));
+    Ok(resolved.to_string())
+}
+
+fn github_manifest_url(segments: &[&str]) -> Option<String> {
+    let [owner, repo, rest @ ..] = segments else {
+        return None;
+    };
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    match rest {
+        [] => Some(format!(
+            "https://raw.githubusercontent.com/{}/{}/HEAD/extension.json",
+            owner, repo
+        )),
+        [kind, branch, path @ ..] if *kind == "tree" && !branch.is_empty() => {
+            let base = if path.is_empty() {
+                format!(
+                    "https://raw.githubusercontent.com/{}/{}/{}",
+                    owner, repo, branch
+                )
+            } else {
+                format!(
                     "https://raw.githubusercontent.com/{}/{}/{}/{}",
-                    owner, repo, branch, file
-                ));
-            }
+                    owner,
+                    repo,
+                    branch,
+                    path.join("/")
+                )
+            };
+            Some(format!("{}/extension.json", base.trim_end_matches('/')))
         }
-    }
-
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        if trimmed.ends_with(".json") {
-            return Ok(trimmed.to_string());
+        [kind, branch, file @ ..] if *kind == "blob" && !branch.is_empty() && !file.is_empty() => {
+            Some(format!(
+                "https://raw.githubusercontent.com/{}/{}/{}/{}",
+                owner,
+                repo,
+                branch,
+                file.join("/")
+            ))
         }
-        return Ok(format!("{}/extension.json", trimmed));
+        _ => None,
     }
-
-    Err(anyhow::anyhow!(
-        "Extension URL must be a JSON URL or a GitHub repository/tree URL, got '{}'",
-        url
-    ))
 }
 
 fn base_url(manifest_url: &str) -> Result<String> {
@@ -102,7 +128,7 @@ fn client() -> Result<Client> {
 }
 
 async fn fetch_bytes(client: &Client, url: &str, max: usize) -> Result<Vec<u8>> {
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -127,21 +153,23 @@ async fn fetch_bytes(client: &Client, url: &str, max: usize) -> Result<Vec<u8>> 
         ));
     }
 
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to read '{}': {}", url, e))?;
-
-    if bytes.len() > max {
-        return Err(anyhow::anyhow!(
-            "Download from '{}' is {} bytes, maximum is {}",
-            url,
-            bytes.len(),
-            max
-        ));
+        .map_err(|e| anyhow::anyhow!("Failed to read '{}': {}", url, e))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max {
+            return Err(anyhow::anyhow!(
+                "Download from '{}' exceeds the {} byte limit",
+                url,
+                max
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn write_relative(root: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
@@ -168,7 +196,7 @@ fn copy_dir(source: &Path, destination: &Path) -> Result<()> {
         let target = destination.join(&name);
         if file_type.is_dir() {
             copy_dir(&path, &target)?;
-        } else {
+        } else if file_type.is_file() {
             fs::copy(&path, &target)?;
         }
     }
@@ -362,6 +390,9 @@ async fn install_from_url_inner(
 }
 
 pub async fn update_by_id(id: &str, yes: bool) -> Result<ExtensionManifest> {
+    if !crate::extension::manifest::valid_id(id) {
+        return Err(anyhow::anyhow!("Invalid extension id '{}'", id));
+    }
     let dir = crate::extension::extension_dir(id);
     if !dir.is_dir() {
         return Err(anyhow::anyhow!(
@@ -447,6 +478,22 @@ mod tests {
         assert_eq!(
             resolve_manifest_url("https://github.com/owner/repo/tree/main/ext").unwrap(),
             "https://raw.githubusercontent.com/owner/repo/main/ext/extension.json"
+        );
+    }
+
+    #[test]
+    fn resolves_signed_json_and_rejects_lookalike_hosts() {
+        assert_eq!(
+            resolve_manifest_url("https://example.com/ext.json?token=abc").unwrap(),
+            "https://example.com/ext.json?token=abc"
+        );
+        assert_eq!(
+            resolve_manifest_url("https://notgithub.com/owner/repo").unwrap(),
+            "https://notgithub.com/owner/repo/extension.json"
+        );
+        assert_eq!(
+            resolve_manifest_url("https://github.com/owner/repo.git").unwrap(),
+            "https://raw.githubusercontent.com/owner/repo/HEAD/extension.json"
         );
     }
 

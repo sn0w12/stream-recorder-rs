@@ -156,6 +156,9 @@ fn load_one(dir: &Path) -> Result<LoadedExtension, String> {
 }
 
 pub fn load_extension_by_id(id: &str) -> Result<LoadedExtension, String> {
+    if !manifest::valid_id(id) {
+        return Err(format!("invalid extension id '{}'", id));
+    }
     let dir = extension_dir(id);
     if !dir.is_dir() {
         return Err(format!("extension '{}' is not installed", id));

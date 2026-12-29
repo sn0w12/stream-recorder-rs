@@ -10,6 +10,7 @@ use mlua::{
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ pub const MAX_LOG_BYTES: usize = 64 * 1024;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 8 * 1024;
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+const MAX_VALUE_NODES: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -126,7 +128,11 @@ fn remaining_ms(deadline: Instant) -> Option<u64> {
     )
 }
 
-fn validate_lua_value(value: &LuaValue, depth: usize) -> Result<(), String> {
+fn validate_lua_value(value: &LuaValue, depth: usize, remaining: &mut usize) -> Result<(), String> {
+    if *remaining == 0 {
+        return Err("value is too large".to_string());
+    }
+    *remaining -= 1;
     match value {
         LuaValue::Nil | LuaValue::Boolean(_) | LuaValue::Integer(_) | LuaValue::Number(_) => Ok(()),
         LuaValue::String(text) => {
@@ -153,7 +159,7 @@ fn validate_lua_value(value: &LuaValue, depth: usize) -> Result<(), String> {
                         return Err("table keys must be strings or integers".to_string());
                     }
                 }
-                validate_lua_value(&value, depth + 1)?;
+                validate_lua_value(&value, depth + 1, remaining)?;
             }
             Ok(())
         }
@@ -162,7 +168,8 @@ fn validate_lua_value(value: &LuaValue, depth: usize) -> Result<(), String> {
 }
 
 fn lua_to_json(lua: &Lua, value: LuaValue) -> Result<Value, String> {
-    validate_lua_value(&value, 0)?;
+    let mut remaining = MAX_VALUE_NODES;
+    validate_lua_value(&value, 0, &mut remaining)?;
     lua.from_value(value)
         .map_err(|e| format!("value cannot be converted to JSON: {}", e))
 }
@@ -235,6 +242,10 @@ impl PathPolicy {
         if !self.is_allowed(&canonical, &roots) {
             return Err(format!("path is outside the allowed roots: {}", raw));
         }
+        let shared_workspace = self.extension_dir.join(".workspace");
+        if canonical.starts_with(&shared_workspace) && !canonical.starts_with(&self.workspace_dir) {
+            return Err("path is outside the current extension workspace".to_string());
+        }
         Ok(canonical)
     }
 
@@ -245,34 +256,57 @@ impl PathPolicy {
             return Err("path must not contain '..'".to_string());
         }
 
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.workspace_dir)
+                .map_err(|_| "writes are only allowed inside the extension workspace".to_string())?
+                .to_path_buf()
         } else {
-            self.workspace_dir.join(path)
+            path.to_path_buf()
         };
-
-        let parent = candidate
-            .parent()
-            .ok_or_else(|| "path has no parent directory".to_string())?;
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create {:?}: {}", parent, e))?;
-        let parent = fs::canonicalize(parent)
-            .map_err(|e| format!("failed to resolve {:?}: {}", parent, e))?;
-
-        if !parent.starts_with(&self.workspace_dir) {
-            return Err("writes are only allowed inside the extension workspace".to_string());
-        }
-
-        let file_name = candidate
+        let file_name = relative
             .file_name()
-            .ok_or_else(|| "path has no file name".to_string())?;
-        let target = parent.join(file_name);
-        if target.exists() {
-            let canonical = fs::canonicalize(&target)
-                .map_err(|e| format!("failed to resolve {:?}: {}", target, e))?;
-            if !canonical.starts_with(&self.workspace_dir) {
-                return Err("writes are only allowed inside the extension workspace".to_string());
+            .ok_or_else(|| "path has no file name".to_string())?
+            .to_os_string();
+        let parent_relative = relative.parent().unwrap_or(Path::new(""));
+        let mut parent = self.workspace_dir.clone();
+        for component in parent_relative.components() {
+            match component {
+                Component::CurDir => continue,
+                Component::Normal(part) => {
+                    parent.push(part);
+                    match fs::symlink_metadata(&parent) {
+                        Ok(metadata) => {
+                            if metadata.file_type().is_symlink() {
+                                return Err("path must not traverse symlinks".to_string());
+                            }
+                            if !metadata.is_dir() {
+                                return Err(format!("{:?} is not a directory", parent));
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            fs::create_dir(&parent)
+                                .map_err(|e| format!("failed to create {:?}: {}", parent, e))?;
+                        }
+                        Err(error) => {
+                            return Err(format!("failed to inspect {:?}: {}", parent, error));
+                        }
+                    }
+                }
+                _ => return Err("path must be relative to the extension workspace".to_string()),
             }
-            return Ok(canonical);
+        }
+        let target = parent.join(file_name);
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("path must not traverse symlinks".to_string());
+                }
+                if metadata.is_dir() {
+                    return Err(format!("{:?} is a directory", target));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("failed to inspect {:?}: {}", target, error)),
         }
         Ok(target)
     }
@@ -347,9 +381,12 @@ fn reject_root_relative(raw: &str) -> Result<(), String> {
 const MAX_READ_BYTES: u64 = MAX_FILE_BYTES;
 
 fn read_file_text(path: &Path, max: u64) -> Result<String, String> {
-    let len = fs::metadata(path)
-        .map_err(|e| format!("failed to read metadata for {:?}: {}", path, e))?
-        .len();
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("failed to read metadata for {:?}: {}", path, e))?;
+    if !metadata.is_file() {
+        return Err(format!("{:?} is not a regular file", path));
+    }
+    let len = metadata.len();
     if len > max {
         return Err(format!("file is {} bytes, maximum is {}", len, max));
     }
@@ -357,9 +394,12 @@ fn read_file_text(path: &Path, max: u64) -> Result<String, String> {
 }
 
 fn read_file_bytes(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let len = fs::metadata(path)
-        .map_err(|e| format!("failed to read metadata for {:?}: {}", path, e))?
-        .len();
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("failed to read metadata for {:?}: {}", path, e))?;
+    if !metadata.is_file() {
+        return Err(format!("{:?} is not a regular file", path));
+    }
+    let len = metadata.len();
     if len > max {
         return Err(format!("file is {} bytes, maximum is {}", len, max));
     }
@@ -500,15 +540,14 @@ fn register_api(
     files.set(
         "write",
         lua.create_function(move |_, (path, data): (String, mlua::LuaString)| {
-            let bytes = data.as_bytes().to_vec();
-            if bytes.len() > MAX_READ_BYTES as usize {
+            if data.as_bytes().len() > MAX_READ_BYTES as usize {
                 return Err(runtime_error(format!(
                     "file write exceeds the {} byte limit",
                     MAX_READ_BYTES
                 )));
             }
             let path = files_policy.resolve_write(&path).map_err(runtime_error)?;
-            fs::write(&path, &bytes)
+            fs::write(&path, data.as_bytes())
                 .map_err(|e| runtime_error(format!("failed to write {:?}: {}", path, e)))?;
             Ok(true)
         })?,
@@ -578,7 +617,7 @@ fn register_api(
                 let url: String = options.get("url")?;
                 let method: Option<String> = options.get("method")?;
                 let timeout: Option<u64> = options.get("timeout_ms")?;
-                let max_timeout = remaining.min(30_000);
+                let max_timeout = remaining.clamp(1, 30_000);
                 let timeout_ms = timeout.unwrap_or(10_000).clamp(1, max_timeout);
 
                 let mut headers = Vec::new();
@@ -589,9 +628,18 @@ fn register_api(
                     }
                 }
 
-                let body = options
-                    .get::<Option<mlua::LuaString>>("body")?
-                    .map(|body| body.as_bytes().to_vec());
+                let body = match options.get::<Option<mlua::LuaString>>("body")? {
+                    Some(body) => {
+                        if body.as_bytes().len() > http::MAX_REQUEST_BODY {
+                            return Err(runtime_error(format!(
+                                "request body exceeds the {} byte limit",
+                                http::MAX_REQUEST_BODY
+                            )));
+                        }
+                        Some(body.as_bytes().to_vec())
+                    }
+                    None => None,
+                };
 
                 let response = http::execute(http::HttpRequest {
                     url,
@@ -627,7 +675,7 @@ fn register_api(
                 let program: String = options.get("program")?;
                 let timeout: Option<u64> = options.get("timeout_ms")?;
                 let max_output: Option<usize> = options.get("max_output_bytes")?;
-                let max_timeout = remaining.min(300_000);
+                let max_timeout = remaining.clamp(1, 300_000);
                 let timeout_ms = timeout.unwrap_or(30_000).clamp(1, max_timeout);
 
                 let mut args = Vec::new();
@@ -637,9 +685,18 @@ fn register_api(
                     }
                 }
 
-                let stdin = options
-                    .get::<Option<mlua::LuaString>>("stdin")?
-                    .map(|data| data.as_bytes().to_vec());
+                let stdin = match options.get::<Option<mlua::LuaString>>("stdin")? {
+                    Some(data) => {
+                        if data.as_bytes().len() > process::MAX_STDIN_BYTES {
+                            return Err(runtime_error(format!(
+                                "stdin exceeds the {} byte limit",
+                                process::MAX_STDIN_BYTES
+                            )));
+                        }
+                        Some(data.as_bytes().to_vec())
+                    }
+                    None => None,
+                };
 
                 let mut env = Vec::new();
                 if let Some(table) = options.get::<Option<Table>>("env")? {
