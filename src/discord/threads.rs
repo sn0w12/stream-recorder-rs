@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 use crate::utils::app_config_dir;
+
+static STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ThreadStoreData {
@@ -38,10 +41,27 @@ impl ThreadStore {
 
     /// Save the current mapping to disk.
     fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create store directory: {}", parent.display())
+            })?;
+        }
         let contents =
             serde_json::to_string_pretty(&self.data).context("Failed to serialize thread store")?;
-        fs::write(&self.path, contents)
-            .with_context(|| format!("Failed to write store file: {}", self.path.display()))?;
+        let temp_path = self
+            .path
+            .with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+        fs::write(&temp_path, contents).with_context(|| {
+            format!(
+                "Failed to write temporary store file: {}",
+                temp_path.display()
+            )
+        })?;
+        if let Err(error) = fs::rename(&temp_path, &self.path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error)
+                .with_context(|| format!("Failed to replace store file: {}", self.path.display()));
+        }
         Ok(())
     }
 
@@ -52,6 +72,18 @@ impl ThreadStore {
 
     /// Insert a new mapping and save to disk.
     pub fn insert(&mut self, name: String, id: u64) -> Result<()> {
+        let _guard = STORE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let latest = if self.path.exists() {
+            fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|contents| serde_json::from_str::<ThreadStoreData>(&contents).ok())
+                .unwrap_or_default()
+        } else {
+            ThreadStoreData::default()
+        };
+        self.data = latest;
         self.data.mapping.insert(name, id);
         self.save()
     }

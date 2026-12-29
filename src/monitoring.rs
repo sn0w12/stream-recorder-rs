@@ -28,6 +28,7 @@ pub struct MonitorSupervisor {
     active_monitors: HashMap<String, JoinHandle<()>>,
     failed_monitors: HashMap<String, MonitorFailure>,
     last_monitors: Vec<String>,
+    last_reload_error: Option<String>,
 }
 
 impl MonitorSupervisor {
@@ -38,6 +39,7 @@ impl MonitorSupervisor {
             active_monitors: HashMap::new(),
             failed_monitors: HashMap::new(),
             last_monitors: Vec::new(),
+            last_reload_error: None,
         }
     }
 
@@ -68,6 +70,7 @@ impl MonitorSupervisor {
     async fn reload_and_reconcile(&mut self) {
         match Config::reload() {
             Ok(config) => {
+                self.last_reload_error = None;
                 let monitors = config.get_monitors();
                 let now = Instant::now();
                 let monitor_exited = self
@@ -99,16 +102,20 @@ impl MonitorSupervisor {
                 }
             }
             Err(error) => {
-                eprintln!("Error reloading config: {}", error);
-                let config = Config::get();
-                send_program_error_webhook(
-                    config.get_discord_webhook_url().as_deref(),
-                    "Configuration reload failed",
-                    &format!(
-                        "The running process could not reload `config.toml` and kept the previous configuration.\n\n{error}"
-                    ),
-                )
-                .await;
+                let message = error.to_string();
+                eprintln!("Error reloading config: {}", message);
+                if self.last_reload_error.as_deref() != Some(message.as_str()) {
+                    self.last_reload_error = Some(message.clone());
+                    let config = Config::get();
+                    send_program_error_webhook(
+                        config.get_discord_webhook_url().as_deref(),
+                        "Configuration reload failed",
+                        &format!(
+                            "The running process could not reload `config.toml` and kept the previous configuration.\n\n{message}"
+                        ),
+                    )
+                    .await;
+                }
             }
         }
     }
