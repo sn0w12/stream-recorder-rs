@@ -43,4 +43,9 @@ pub trait ConfigType {
         let _ = default;
         Self::Stored::default()
     }
+
+    /// Whether this setting stores a list that can be edited element-wise.
+    fn is_list() -> bool {
+        false
+    }
 }

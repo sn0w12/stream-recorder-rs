@@ -261,6 +261,19 @@ macro_rules! gen_config {
                 }
             }
 
+            pub fn is_list(&self) -> bool {
+                match self {
+                    $(
+                        ConfigKey::$root_field => <$root_type as $crate::ConfigType>::is_list(),
+                    )*
+                    $(
+                        $(
+                            ConfigKey::$field => <$type as $crate::ConfigType>::is_list(),
+                        )*
+                    )*
+                }
+            }
+
         }
 
         // Typed getters

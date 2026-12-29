@@ -40,6 +40,10 @@ impl<V: ConfigValidator<Option<Vec<String>>>> ConfigType for List<V, Required> {
     fn validate(stored: &Self::Stored) -> Result<(), ConfigError> {
         V::validate(stored)
     }
+
+    fn is_list() -> bool {
+        true
+    }
 }
 
 impl<V: ConfigValidator<Option<Vec<String>>>> ConfigType for List<V, Optional> {
@@ -75,6 +79,10 @@ impl<V: ConfigValidator<Option<Vec<String>>>> ConfigType for List<V, Optional> {
 
     fn validate(stored: &Self::Stored) -> Result<(), ConfigError> {
         V::validate(stored)
+    }
+
+    fn is_list() -> bool {
+        true
     }
 }
 

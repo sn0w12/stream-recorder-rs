@@ -34,18 +34,26 @@ impl<T: ConfigType, V: ConfigValidator<Option<Vec<T::Stored>>>> ConfigType for A
         }
     }
 
-    fn parse(input: &str, _default: &Self::Default) -> Result<Self::Stored, ConfigError> {
-        if input.eq_ignore_ascii_case("none") {
+    fn parse(input: &str, default: &Self::Default) -> Result<Self::Stored, ConfigError> {
+        let trimmed_input = input.trim();
+        if trimmed_input.is_empty() || trimmed_input.eq_ignore_ascii_case("none") {
             return Ok(None);
         }
-        let items: Vec<T::Stored> = input
+        let mut items = Vec::new();
+        for (index, trimmed) in trimmed_input
             .split(',')
-            .map(|s| {
-                let trimmed = s.trim();
-                T::parse(trimmed, &T::Default::default())
-                    .map_err(|e| ConfigError::InvalidValue(format!("invalid '{}': {}", trimmed, e)))
-            })
-            .collect::<Result<_, _>>()?;
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .enumerate()
+        {
+            let element_default = default.get(index).cloned().unwrap_or_default();
+            items.push(T::parse(trimmed, &element_default).map_err(|e| {
+                ConfigError::InvalidValue(format!("invalid '{}': {}", trimmed, e))
+            })?);
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(items))
     }
 
@@ -91,6 +99,10 @@ impl<T: ConfigType, V: ConfigValidator<Option<Vec<T::Stored>>>> ConfigType for A
 
     fn validate(stored: &Self::Stored) -> Result<(), ConfigError> {
         V::validate(stored)
+    }
+
+    fn is_list() -> bool {
+        true
     }
 }
 
@@ -149,6 +161,17 @@ mod tests {
         let stored = Some(vec![Some(1u32), Some(2u32), Some(3u32)]);
         let formatted = ArrayOf::<U32>::format(&stored, &default);
         assert_eq!(formatted, "1, 2, 3");
+    }
+
+    #[test]
+    fn array_of_uses_configured_element_defaults() {
+        let parsed = ArrayOf::<Bool>::parse("false", &vec![true]).unwrap();
+        assert_eq!(ArrayOf::<Bool>::get(&parsed, &vec![true]), vec![false]);
+    }
+
+    #[test]
+    fn array_of_empty_input_is_none() {
+        assert!(ArrayOf::<U32>::parse("  ", &Vec::new()).unwrap().is_none());
     }
 
     #[test]

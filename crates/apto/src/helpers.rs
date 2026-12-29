@@ -33,13 +33,15 @@ pub fn normalize_list_value(
 
 /// Parse a comma-separated list from a string.
 pub fn parse_csv_list(input: &str) -> Option<Vec<String>> {
-    if input.eq_ignore_ascii_case("none") {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         None
     } else {
         Some(
-            input
+            trimmed
                 .split(',')
                 .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
                 .collect(),
         )
     }
