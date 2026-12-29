@@ -3205,7 +3205,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 [[package]]
 name = "upio"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "futures",
  "upio-core",
@@ -3220,7 +3220,7 @@ dependencies = [
 [[package]]
 name = "upio-browser"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "anyhow",
  "chaser-oxide",
@@ -3234,7 +3234,7 @@ dependencies = [
 [[package]]
 name = "upio-core"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3252,7 +3252,7 @@ dependencies = [
 [[package]]
 name = "uploader-bunkr"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3269,7 +3269,7 @@ dependencies = [
 [[package]]
 name = "uploader-fileditch"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -3283,7 +3283,7 @@ dependencies = [
 [[package]]
 name = "uploader-filester"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3298,7 +3298,7 @@ dependencies = [
 [[package]]
 name = "uploader-gofile"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3312,7 +3312,7 @@ dependencies = [
 [[package]]
 name = "uploader-goonbox"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3329,7 +3329,7 @@ dependencies = [
 [[package]]
 name = "uploader-pixeldrain"
 version = "0.1.0"
-source = "git+https://github.com/sn0w12/upio?rev=a815f95f55a443c5a15b168384feeef04f0d4087#a815f95f55a443c5a15b168384feeef04f0d4087"
+source = "git+https://github.com/sn0w12/upio?rev=0610be8c57ee5c42b8ceef9216c622d4c88903f6#0610be8c57ee5c42b8ceef9216c622d4c88903f6"
 dependencies = [
  "async-trait",
  "base64",
