@@ -106,6 +106,7 @@ pub fn render_template_with_extensions(
     let mut reg = Handlebars::new();
     reg.register_escape_fn(handlebars::no_escape);
     reg.register_helper("add", Box::new(add));
+    reg.register_helper("sub", Box::new(sub));
     reg.register_helper("gt", Box::new(gt));
     reg.register_helper("lt", Box::new(lt));
     reg.register_helper("ne", Box::new(ne));
@@ -241,6 +242,20 @@ mod tests {
         );
 
         assert_eq!(rendered, "mixedcaseuser|LIVE SESSION");
+    }
+
+    #[test]
+    fn render_template_registers_sub_helper() {
+        let mut context = HashMap::new();
+        context.insert(
+            "upload_urls".to_string(),
+            TemplateValue::Array(vec![
+                "https://example.com/one".to_string(),
+                "https://example.com/two".to_string(),
+            ]),
+        );
+
+        assert_eq!(render_template("{{sub upload_urls_len 1}}", &context), "1");
     }
 
     #[test]

@@ -106,9 +106,9 @@ fn load_env_var(key: &str) -> Option<String> {
             let k = k.trim();
             let v = v.trim();
             if k == key {
-                // Remove matching surrounding quotes if present
-                let v = if (v.starts_with('"') && v.ends_with('"'))
-                    || (v.starts_with('\'') && v.ends_with('\''))
+                let v = if v.len() >= 2
+                    && ((v.starts_with('"') && v.ends_with('"'))
+                        || (v.starts_with('\'') && v.ends_with('\'')))
                 {
                     &v[1..v.len() - 1]
                 } else {

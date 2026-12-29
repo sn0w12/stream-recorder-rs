@@ -65,18 +65,24 @@ impl FromStr for FileSize {
         let num: f64 = num_part
             .parse()
             .map_err(|e| format!("invalid number: {}", e))?;
-        let file_size = match unit_part.to_uppercase().as_str() {
-            "B" => Self::from_bytes(num as u64),
-            "KB" => Self::from_kb(num as u64),
-            "KIB" => Self::from_kib(num as u64),
-            "MB" => Self::from_mb(num as u64),
-            "MIB" => Self::from_mib(num as u64),
-            "GB" => Self::from_gb(num as u64),
-            "GIB" => Self::from_gib(num as u64),
-            "" => Self::from_bytes(num as u64),
+        if !num.is_finite() || num < 0.0 {
+            return Err("file size must be a finite non-negative number".to_string());
+        }
+        let unit_bytes = match unit_part.to_uppercase().as_str() {
+            "B" | "" => 1_u64,
+            "KB" => Self::BYTES_PER_KB,
+            "KIB" => Self::BYTES_PER_KIB,
+            "MB" => Self::BYTES_PER_MB,
+            "MIB" => Self::BYTES_PER_MIB,
+            "GB" => Self::BYTES_PER_GB,
+            "GIB" => Self::BYTES_PER_GIB,
             _ => return Err(format!("invalid unit: {}", unit_part)),
         };
-        Ok(file_size)
+        let bytes = num * unit_bytes as f64;
+        if !bytes.is_finite() || bytes >= u64::MAX as f64 {
+            return Err("file size is too large".to_string());
+        }
+        Ok(Self::from_bytes(bytes as u64))
     }
 }
 
@@ -157,6 +163,9 @@ impl<'de> Deserialize<'de> for FileSize {
 impl fmt::Display for FileSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let bytes = self.0;
+        if bytes == 0 {
+            return write!(f, "0B");
+        }
 
         let candidates = [
             (Self::BYTES_PER_GIB, "GiB"),
@@ -210,7 +219,11 @@ mod tests {
         assert_eq!("5MiB".parse::<FileSize>().unwrap(), FileSize::from_mib(5));
         assert_eq!(
             "  1.5gb  ".parse::<FileSize>().unwrap(),
-            FileSize::from_gb(1)
+            FileSize::from_bytes(1_500_000_000)
+        );
+        assert_eq!(
+            "0.5KiB".parse::<FileSize>().unwrap(),
+            FileSize::from_bytes(512)
         );
     }
 
@@ -222,6 +235,7 @@ mod tests {
 
     #[test]
     fn formats_human_readable_sizes() {
+        assert_eq!(FileSize::from_bytes(0).to_string(), "0B");
         assert_eq!(FileSize::from_bytes(1_024).to_string(), "1KiB");
         assert_eq!(FileSize::from_bytes(1_000_000).to_string(), "1MB");
         assert_eq!(FileSize::from_bytes(20_000_000_000).to_string(), "20GB");

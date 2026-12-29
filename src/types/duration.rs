@@ -22,11 +22,9 @@ impl DurationValue {
     }
 
     pub fn from_secs_f64(seconds: f64) -> Result<Self, String> {
-        if !seconds.is_finite() || seconds < 0.0 {
-            return Err("duration must be a finite non-negative number".to_string());
-        }
-
-        Ok(Self(Duration::from_secs_f64(seconds)))
+        let duration = Duration::try_from_secs_f64(seconds)
+            .map_err(|_| "duration must be a finite non-negative number".to_string())?;
+        Ok(Self(duration))
     }
 
     pub fn into_duration(self) -> Duration {
@@ -293,6 +291,13 @@ mod tests {
         assert_eq!(DurationValue::from_millis(500).to_string(), "500ms");
         assert_eq!(DurationValue::from_secs(90).to_string(), "1m 30s");
         assert_eq!(DurationValue::from_secs(0).to_string(), "0s");
+    }
+
+    #[test]
+    fn rejects_overflowing_seconds_f64() {
+        assert!(DurationValue::from_secs_f64(f64::MAX).is_err());
+        assert!(DurationValue::from_secs_f64(-1.0).is_err());
+        assert!(DurationValue::from_secs_f64(f64::NAN).is_err());
     }
 
     #[test]
