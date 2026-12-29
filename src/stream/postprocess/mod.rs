@@ -60,6 +60,7 @@ pub async fn post_process_session(
         .filter(|f| {
             if !Path::new(f).exists() {
                 eprintln!("Segment file missing, skipping: {}", f);
+                storage::remove_pending(std::slice::from_ref(f));
                 false
             } else {
                 true
@@ -177,6 +178,7 @@ async fn post_process_stream(
     let config = Config::get();
 
     if let Some(min_duration) = config.get_min_stream_duration()
+        && let Some(duration) = duration
         && handle_minimum_duration(
             &output_path,
             duration,
@@ -189,6 +191,7 @@ async fn post_process_stream(
         return Ok(());
     }
 
+    let duration = duration.unwrap_or(DurationValue::ZERO);
     let config = Config::get();
     let webhook_url = config.get_discord_webhook_url();
     if let Err(error) =
@@ -328,6 +331,7 @@ async fn concat_video_files(files: &[String]) -> StreamResult<String> {
     let output = ffmpeg::run_ffmpeg_output(&args).await?;
 
     if !output.status.success() {
+        let _ = tokio::fs::remove_file(&combined_path).await;
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!(
             "ffmpeg concat failed for {} segment(s): {}",
@@ -359,7 +363,10 @@ fn build_ffconcat_manifest(files: &[String]) -> StreamResult<String> {
 
 async fn generate_thumbnail(output_path: &str) -> String {
     let config = Config::get();
-    let thumbnail_path = output_path.replace(".mp4", "_thumb.jpg");
+    let thumbnail_path = storage::recording_thumbnail_path(Path::new(output_path))
+        .unwrap_or_else(|| PathBuf::from(output_path).with_extension("jpg"))
+        .to_string_lossy()
+        .to_string();
 
     if let Err(error) = create_video_thumbnail_grid(
         Path::new(output_path),
@@ -585,12 +592,13 @@ fn insert_upload_template_values(
     }
 }
 
-async fn get_video_metadata(output_path: &str) -> StreamResult<(FileSize, DurationValue)> {
+async fn get_video_metadata(output_path: &str) -> StreamResult<(FileSize, Option<DurationValue>)> {
     let metadata = std::fs::metadata(output_path)?;
     let file_size_bytes = metadata.len();
     let file_size = FileSize::from_bytes(file_size_bytes);
 
     let duration = match tokio::process::Command::new("ffprobe")
+        .kill_on_drop(true)
         .args([
             "-v",
             "quiet",
@@ -602,20 +610,21 @@ async fn get_video_metadata(output_path: &str) -> StreamResult<(FileSize, Durati
         .output()
         .await
     {
-        Ok(output) => {
-            if let Ok(json) = serde_json::from_slice::<Value>(&output.stdout) {
-                let seconds = json["format"]["duration"]
+        Ok(output) if output.status.success() => serde_json::from_slice::<Value>(&output.stdout)
+            .ok()
+            .and_then(|json| {
+                let value = &json["format"]["duration"];
+                value
                     .as_str()
-                    .unwrap_or("0")
-                    .parse::<f64>()
-                    .unwrap_or(0.0);
-                DurationValue::from_secs_f64(seconds).unwrap_or(DurationValue::ZERO)
-            } else {
-                DurationValue::ZERO
-            }
-        }
-        Err(_) => DurationValue::ZERO,
+                    .and_then(|seconds| seconds.parse::<f64>().ok())
+                    .or_else(|| value.as_f64())
+            })
+            .and_then(|seconds| DurationValue::from_secs_f64(seconds).ok()),
+        _ => None,
     };
+    if duration.is_none() {
+        eprintln!("Failed to determine duration for {}", output_path);
+    }
 
     Ok((file_size, duration))
 }
@@ -635,8 +644,9 @@ async fn handle_minimum_duration(
         );
         let output_path_buf = Path::new(output_path);
 
-        send_minimum_duration_webhook(webhook_url, &stream_info).await?;
+        let webhook_result = send_minimum_duration_webhook(webhook_url, &stream_info).await;
         storage::delete_recording_assets(output_path_buf).await;
+        webhook_result?;
         return Ok(true);
     }
 

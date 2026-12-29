@@ -10,7 +10,7 @@ use crate::stream::messages::{
 use crate::stream::postprocess::storage::{add_pending, remove_pending};
 use crate::utils::slugify;
 use chrono::{DateTime, Utc};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::{Duration, sleep};
 
@@ -45,9 +45,8 @@ impl StreamRecorder {
         Ok(Self { child })
     }
 
-    async fn wait(mut self) -> StreamResult<()> {
-        self.child.wait().await?;
-        Ok(())
+    async fn wait(mut self) -> StreamResult<ExitStatus> {
+        Ok(self.child.wait().await?)
     }
 
     async fn wait_with_metadata_refresh(
@@ -55,15 +54,14 @@ impl StreamRecorder {
         stream_info: &mut StreamInfo,
         token: &str,
         refresh_interval: Duration,
-    ) -> StreamResult<()> {
+    ) -> StreamResult<ExitStatus> {
         let wait = self.child.wait();
         tokio::pin!(wait);
 
         loop {
             tokio::select! {
                 result = &mut wait => {
-                    result?;
-                    return Ok(());
+                    return result.map_err(Into::into);
                 }
                 _ = sleep(refresh_interval) => {
                     refresh_stream_info(stream_info, token).await;
@@ -146,12 +144,42 @@ pub async fn record_segment(
         } else {
             recorder.wait().await
         };
-    if let Err(e) = wait_result {
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(e) => {
+            remove_pending(std::slice::from_ref(&output_path));
+            return Err(e);
+        }
+    };
+    if let Err(e) = verify_recording_output(&output_path, status).await {
         remove_pending(std::slice::from_ref(&output_path));
         return Err(e);
     }
 
     Ok(Some(output_path))
+}
+
+async fn verify_recording_output(path: &str, status: ExitStatus) -> StreamResult<()> {
+    let has_output = tokio::fs::metadata(path)
+        .await
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
+
+    if status.success() {
+        if has_output {
+            Ok(())
+        } else {
+            Err(format!("ffmpeg produced no recording at {}", path).into())
+        }
+    } else if has_output {
+        eprintln!(
+            "ffmpeg exited with {} for {}; keeping partial recording",
+            status, path
+        );
+        Ok(())
+    } else {
+        Err(format!("ffmpeg failed with {} for {}", status, path).into())
+    }
 }
 
 fn build_output_path(username: &str) -> StreamResult<String> {

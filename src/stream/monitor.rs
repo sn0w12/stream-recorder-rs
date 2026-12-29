@@ -203,6 +203,10 @@ async fn next_live_stream(
 
         sleep(fetch_interval.min(deadline - now)).await;
 
+        if Instant::now() >= deadline {
+            return None;
+        }
+
         match run_pipeline(username, platform, token).await {
             Ok(PipelineOutcome::Live(vars)) => {
                 if let Some(info) = StreamInfo::from_pipeline(username, platform, &vars) {

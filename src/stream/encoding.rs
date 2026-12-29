@@ -368,11 +368,12 @@ pub async fn detect_best_hw_encoder(encoding: &VideoEncoding) -> Option<(String,
             continue; // not present in this ffmpeg build
         }
 
-        let works = match cached_encoder_probe(&profile.codec) {
+        let probe_key = format!("{}:{}", profile.codec, profile.options.join("\u{1f}"));
+        let works = match cached_encoder_probe(&probe_key) {
             Some(works) => works,
             None => {
                 let works = verify_hw_encoder(&profile).await.is_ok();
-                store_encoder_probe(&profile.codec, works);
+                store_encoder_probe(&probe_key, works);
                 works
             }
         };
@@ -451,6 +452,7 @@ pub fn build_ffmpeg_args(
     max_fps: Option<u32>,
 ) -> Vec<String> {
     let mut ffmpeg_args: Vec<String> = vec!["-loglevel".into(), "quiet".into()];
+    let hw_encoder_was_none = hw_encoder.is_none();
 
     if let Some((codec, opts)) = hw_encoder {
         ffmpeg_args.extend(runtime_input_options(&codec));
@@ -475,6 +477,7 @@ pub fn build_ffmpeg_args(
             }
             VideoEncoding::ConstantBitrate(bitrate) => {
                 println!("No hardware encoder available, using constant bitrate software encoding");
+                let cap = max_bitrate.unwrap_or(bitrate.as_str()).to_string();
                 ffmpeg_args.push("-i".into());
                 ffmpeg_args.push(playback_url.to_string());
                 ffmpeg_args.extend(vec![
@@ -485,16 +488,18 @@ pub fn build_ffmpeg_args(
                     "-b:v".into(),
                     bitrate.clone(),
                     "-maxrate".into(),
-                    bitrate.clone(),
+                    cap.clone(),
                     "-bufsize".into(),
-                    bitrate.clone(),
+                    cap,
                 ]);
             }
         }
     }
 
-    // Apply optional max bitrate cap
-    if let Some(rate) = max_bitrate {
+    let software_cbr = hw_encoder_was_none && matches!(encoding, VideoEncoding::ConstantBitrate(_));
+    if let Some(rate) = max_bitrate
+        && !software_cbr
+    {
         ffmpeg_args.extend(vec![
             "-maxrate".into(),
             rate.to_string(),
@@ -503,9 +508,22 @@ pub fn build_ffmpeg_args(
         ]);
     }
 
-    // Apply optional max FPS cap
     if let Some(fps) = max_fps {
-        ffmpeg_args.extend(vec!["-filter:v".into(), format!("fps={}", fps)]);
+        let fps_filter = format!("fps={}", fps);
+        if let Some(index) = ffmpeg_args
+            .iter()
+            .position(|arg| arg == "-vf" || arg == "-filter:v")
+            && let Some(filter) = ffmpeg_args.get_mut(index + 1)
+        {
+            if filter.is_empty() {
+                *filter = fps_filter;
+            } else {
+                filter.push(',');
+                filter.push_str(&fps_filter);
+            }
+        } else {
+            ffmpeg_args.extend(vec!["-filter:v".into(), fps_filter]);
+        }
     }
 
     // Add audio encoding and output path
@@ -532,6 +550,46 @@ mod tests {
         assert_eq!(videotoolbox_quality_percent(23), 56);
         assert_eq!(videotoolbox_quality_percent(51), 1);
         assert_eq!(videotoolbox_quality_percent(99), 1);
+    }
+
+    #[test]
+    fn build_ffmpeg_args_merges_fps_into_existing_filter() {
+        let args = build_ffmpeg_args(
+            "https://example.com/live.m3u8",
+            "output.mp4",
+            &VideoEncoding::Quality(19),
+            Some((
+                "h264_vaapi".to_string(),
+                vec![
+                    "-vf".to_string(),
+                    "format=nv12,hwupload".to_string(),
+                    "-c:v".to_string(),
+                    "h264_vaapi".to_string(),
+                ],
+            )),
+            None,
+            Some(30),
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window == ["-vf", "format=nv12,hwupload,fps=30"])
+        );
+        assert!(!args.iter().any(|arg| arg == "-filter:v"));
+    }
+
+    #[test]
+    fn build_ffmpeg_args_uses_single_maxrate_pair_for_software_cbr() {
+        let args = build_ffmpeg_args(
+            "https://example.com/live.m3u8",
+            "output.mp4",
+            &VideoEncoding::ConstantBitrate("4M".to_string()),
+            None,
+            Some("6M"),
+            None,
+        );
+        assert_eq!(args.iter().filter(|arg| *arg == "-maxrate").count(), 1);
+        assert!(args.windows(2).any(|window| window == ["-maxrate", "6M"]));
+        assert!(args.windows(2).any(|window| window == ["-b:v", "4M"]));
     }
 
     #[test]

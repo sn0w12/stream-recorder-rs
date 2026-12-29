@@ -80,8 +80,9 @@ pub async fn manage_disk_space() -> StreamResult<()> {
     }
 
     let files: Vec<_> = all_files
-        .into_iter()
+        .iter()
         .filter(|f| !is_pending(&f.path))
+        .cloned()
         .collect();
     if files.is_empty() {
         return Ok(());
@@ -104,7 +105,7 @@ pub async fn manage_disk_space() -> StreamResult<()> {
         planned_deletions.extend(age_candidates);
     }
     if let Some(keep_latest_per_user) = config.get_retention_keep_latest_per_user() {
-        let keep_set = retention_keep_latest_per_user(&files, keep_latest_per_user);
+        let keep_set = retention_keep_latest_per_user(&all_files, keep_latest_per_user);
         let per_user_count = files
             .iter()
             .filter(|file| {
@@ -178,7 +179,7 @@ pub async fn delete_recording_assets(recording_path: &Path) {
     }
 }
 
-fn recording_thumbnail_path(recording_path: &Path) -> Option<PathBuf> {
+pub fn recording_thumbnail_path(recording_path: &Path) -> Option<PathBuf> {
     recording_path
         .file_stem()
         .map(|stem| recording_path.with_file_name(format!("{}_thumb.jpg", stem.to_string_lossy())))

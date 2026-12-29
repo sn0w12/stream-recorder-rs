@@ -76,14 +76,9 @@ pub async fn create_video_thumbnail_grid(
 /// Gets the duration of a video file using ffprobe.
 async fn get_video_duration(input_path: &Path) -> Result<DurationValue> {
     let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            input_path.to_str().unwrap(),
-        ])
+        .kill_on_drop(true)
+        .args(["-v", "quiet", "-print_format", "json", "-show_format"])
+        .arg(input_path)
         .output()
         .await?;
 
