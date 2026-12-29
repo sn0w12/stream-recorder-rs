@@ -309,6 +309,13 @@ impl PlatformConfig {
     /// The optional `source` parameter is used in error messages to identify
     /// the file or URL that produced the config.
     pub fn validate(&self, source: &str) -> Result<()> {
+        if !valid_platform_id(&self.id) {
+            return Err(anyhow::anyhow!(
+                "Platform config {}: `id` must contain only letters, digits, '_' or '-' (got '{}')",
+                source,
+                self.id
+            ));
+        }
         if !self.base_url.ends_with('/') {
             return Err(anyhow::anyhow!(
                 "Platform config {}: `base_url` must end with '/' (got '{}')",
@@ -569,6 +576,9 @@ impl PlatformConfig {
     /// Returns an error if the platform is not installed, if it has no saved
     /// `source_url` (i.e. was installed manually), or if the download fails.
     pub async fn update_by_id(id: &str) -> Result<Self> {
+        if !valid_platform_id(id) {
+            return Err(anyhow::anyhow!("Invalid platform id '{}'", id));
+        }
         let dir = Self::platforms_dir();
         let file_path = dir.join(format!("{}.json", id));
         if !file_path.exists() {
@@ -652,6 +662,9 @@ impl PlatformConfig {
     ///
     /// Returns an error if the platform is not found or the file cannot be deleted.
     pub fn remove_by_id(id: &str) -> Result<()> {
+        if !valid_platform_id(id) {
+            return Err(anyhow::anyhow!("Invalid platform id '{}'", id));
+        }
         let dir = Self::platforms_dir();
         let file_path = dir.join(format!("{}.json", id));
         if !file_path.exists() {
@@ -678,44 +691,78 @@ impl PlatformConfig {
 ///
 /// Any other URL (non-GitHub, direct blob links, raw URLs, etc.) is returned
 /// unchanged.
+fn valid_platform_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn resolve_github_url(url: &str) -> String {
-    // Normalize and accept either a full GitHub URL or the shorthand
-    // `owner/repo` (optionally with `/tree/{branch}[/{path}]`).
-    // If the input is a non-GitHub absolute URL, return it unchanged.
-    let s = url.trim_end_matches('/');
-
-    // If it's an absolute URL but not GitHub, leave it alone.
-    if s.contains("://") && !s.contains("github.com/") {
-        return url.to_string();
-    }
-
-    // Strip everything up to and including `github.com/` when present,
-    // otherwise treat the whole input as the path (shorthand form).
-    let path = if let Some(idx) = s.find("github.com/") {
-        &s[idx + "github.com/".len()..]
+    let trimmed = url.trim();
+    let parsed = if trimmed.contains("://") {
+        let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+            return url.to_string();
+        };
+        let host = parsed.host_str().unwrap_or_default();
+        if host != "github.com" && host != "www.github.com" {
+            return url.to_string();
+        }
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+            .unwrap_or_default();
+        parse_github_segments(&segments)
     } else {
-        s
+        let normalized = trimmed.trim_end_matches('/');
+        let segments: Vec<&str> = normalized
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        parse_github_segments(&segments)
+    };
+    let Some((owner, repo, branch, subpath)) = parsed else {
+        return url.to_string();
     };
 
-    // Use splitn(5) so that a sub-path after the branch is kept as one segment.
-    let segments: Vec<&str> = path.splitn(5, '/').collect();
-    match segments.as_slice() {
-        [owner, repo] => format!(
-            "https://raw.githubusercontent.com/{}/{}/HEAD/platform.json",
-            owner, repo
+    let repo = repo.strip_suffix(".git").unwrap_or(&repo);
+    let branch = branch.as_deref().unwrap_or("HEAD");
+    match subpath {
+        Some(subpath) => format!(
+            "https://raw.githubusercontent.com/{}/{}/{}/{}/platform.json",
+            owner,
+            repo,
+            branch,
+            subpath.trim_matches('/')
         ),
-        [owner, repo, tree, branch] if *tree == "tree" => format!(
+        None => format!(
             "https://raw.githubusercontent.com/{}/{}/{}/platform.json",
             owner, repo, branch
         ),
-        [owner, repo, tree, branch, subpath] if *tree == "tree" => {
-            let subpath = subpath.trim_end_matches('/');
-            format!(
-                "https://raw.githubusercontent.com/{}/{}/{}/{}/platform.json",
-                owner, repo, branch, subpath
-            )
+    }
+}
+
+fn parse_github_segments(
+    segments: &[&str],
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    match segments {
+        [owner, repo] if !owner.is_empty() && !repo.is_empty() => {
+            Some(((*owner).to_string(), (*repo).to_string(), None, None))
         }
-        _ => url.to_string(),
+        [owner, repo, tree, branch, rest @ ..] if *tree == "tree" && !branch.is_empty() => {
+            let subpath = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.join("/"))
+            };
+            Some((
+                (*owner).to_string(),
+                (*repo).to_string(),
+                Some((*branch).to_string()),
+                subpath,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -741,7 +788,7 @@ fn resolve_github_url(url: &str) -> String {
 /// ```
 pub fn extract_json_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     let mut current = value;
-    for segment in parse_path_segments(path) {
+    for segment in parse_path_segments(path)? {
         current = match segment {
             PathSegment::Key(key) => current.get(&key)?,
             PathSegment::Index(idx) => current.get(idx)?,
@@ -759,7 +806,7 @@ enum PathSegment {
 }
 
 /// Parses a dot-notation path with optional array indices into a sequence of segments.
-fn parse_path_segments(path: &str) -> Vec<PathSegment> {
+fn parse_path_segments(path: &str) -> Option<Vec<PathSegment>> {
     let mut segments = Vec::new();
     let mut remaining = path;
 
@@ -784,18 +831,15 @@ fn parse_path_segments(path: &str) -> Vec<PathSegment> {
 
         // Consume any immediately following `[N]` array indices.
         while remaining.starts_with('[') {
-            if let Some(close) = remaining.find(']') {
-                if let Ok(idx) = remaining[1..close].parse::<usize>() {
-                    segments.push(PathSegment::Index(idx));
-                }
-                remaining = &remaining[close + 1..];
-            } else {
-                break; // malformed path – stop parsing
+            let close = remaining.find(']')?;
+            if let Ok(idx) = remaining[1..close].parse::<usize>() {
+                segments.push(PathSegment::Index(idx));
             }
+            remaining = &remaining[close + 1..];
         }
     }
 
-    segments
+    Some(segments)
 }
 
 #[cfg(test)]
@@ -854,6 +898,13 @@ mod tests {
             extract_json_value(&v, "response[0].id").and_then(|v| v.as_str()),
             Some("abc")
         );
+    }
+
+    #[test]
+    fn test_extract_malformed_path_returns_none() {
+        let value = json!({"data": [1, 2]});
+        assert!(extract_json_value(&value, "data[").is_none());
+        assert!(extract_json_value(&value, "data[0").is_none());
     }
 
     #[test]
@@ -1245,6 +1296,49 @@ mod tests {
             serde_json::from_str(&serialized).expect("serialized platform should deserialize");
 
         assert_eq!(back.title_clean_regex, p.title_clean_regex);
+    }
+
+    #[test]
+    fn test_resolve_github_url_handles_queries_and_git_suffix() {
+        assert_eq!(
+            resolve_github_url("https://github.com/owner/repo.git"),
+            "https://raw.githubusercontent.com/owner/repo/HEAD/platform.json"
+        );
+        assert_eq!(
+            resolve_github_url("https://github.com/owner/repo?tab=readme"),
+            "https://raw.githubusercontent.com/owner/repo/HEAD/platform.json"
+        );
+        assert_eq!(
+            resolve_github_url("https://notgithub.com/owner/repo"),
+            "https://notgithub.com/owner/repo"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_platform_id() {
+        let mut platform = PlatformConfig {
+            id: "../escape".to_string(),
+            name: "Bad".to_string(),
+            base_url: "https://example.com/".to_string(),
+            fallback_base_urls: None,
+            icon: None,
+            token_name: None,
+            headers: HashMap::new(),
+            steps: Vec::new(),
+            source_url: None,
+            version: "1.0.0".to_string(),
+            stream_recorder_version: None,
+            title_clean_regex: None,
+        };
+        assert!(platform.validate("test").is_err());
+        platform.id = "valid_id-1".to_string();
+        assert!(platform.validate("test").is_err());
+        platform.steps = vec![PipelineStep {
+            endpoint: "test".to_string(),
+            live_check: None,
+            extract: HashMap::new(),
+        }];
+        assert!(platform.validate("test").is_ok());
     }
 
     #[test]

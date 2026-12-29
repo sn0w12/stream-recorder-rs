@@ -37,10 +37,25 @@ pub struct PipelineDebugReport {
 }
 
 fn substitute_variables(template: &str, vars: &HashMap<String, String>) -> String {
-    let mut resolved = template.to_string();
-    for (var_key, var_val) in vars {
-        resolved = resolved.replace(&format!("{{{}}}", var_key), var_val);
+    let mut resolved = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        resolved.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('}') else {
+            resolved.push_str(&rest[start..]);
+            return resolved;
+        };
+        let key = &after_start[..end];
+        let original = &rest[start..start + end + 2];
+        if let Some(value) = vars.get(key) {
+            resolved.push_str(value);
+        } else {
+            resolved.push_str(original);
+        }
+        rest = &after_start[end + 1..];
     }
+    resolved.push_str(rest);
     resolved
 }
 
@@ -89,14 +104,27 @@ fn extract_step_variables(
         }
     }
 
-    for (var_name, spec) in &step.extract {
-        if !spec.contains('{') {
-            continue;
+    let mut pending: Vec<(&String, &String)> = step
+        .extract
+        .iter()
+        .filter(|(_, spec)| spec.contains('{'))
+        .collect();
+    while !pending.is_empty() {
+        let mut progress = false;
+        let mut remaining = Vec::new();
+        for (var_name, spec) in pending {
+            if let Some(value) = resolve_extract_value(spec, data, vars) {
+                vars.insert(var_name.clone(), value.clone());
+                extracted.insert(var_name.clone(), value);
+                progress = true;
+            } else {
+                remaining.push((var_name, spec));
+            }
         }
-        if let Some(value) = resolve_extract_value(spec, data, vars) {
-            vars.insert(var_name.clone(), value.clone());
-            extracted.insert(var_name.clone(), value);
+        if !progress {
+            break;
         }
+        pending = remaining;
     }
 
     extracted
@@ -146,7 +174,11 @@ async fn fetch_endpoint(
     has_fallback: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
     let mut retry_count = 0;
-    let mut delay = initial_delay;
+    let mut delay = if initial_delay.is_finite() && initial_delay >= 0.0 {
+        initial_delay.min(300.0)
+    } else {
+        1.0
+    };
     loop {
         let response_result = client.get(full_url).send().await;
         let response = match response_result {
@@ -157,7 +189,7 @@ async fn fetch_endpoint(
                 }
                 retry_count += 1;
                 sleep(Duration::from_secs_f64(delay)).await;
-                delay *= 2.0;
+                delay = (delay * 2.0).min(300.0);
                 continue;
             }
         };
@@ -171,10 +203,11 @@ async fn fetch_endpoint(
                 .headers()
                 .get("retry-after")
                 .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.parse::<f64>().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
                 .unwrap_or(delay);
-            sleep(Duration::from_secs_f64(retry_after)).await;
-            delay *= 2.0;
+            sleep(Duration::from_secs_f64(retry_after.min(300.0))).await;
+            delay = (delay * 2.0).min(300.0);
             continue;
         }
 
@@ -188,7 +221,7 @@ async fn fetch_endpoint(
             }
             retry_count += 1;
             sleep(Duration::from_secs_f64(delay)).await;
-            delay *= 2.0;
+            delay = (delay * 2.0).min(300.0);
             continue;
         }
 
@@ -200,7 +233,7 @@ async fn fetch_endpoint(
                 }
                 retry_count += 1;
                 sleep(Duration::from_secs_f64(delay)).await;
-                delay *= 2.0;
+                delay = (delay * 2.0).min(300.0);
                 continue;
             }
         }
@@ -213,6 +246,7 @@ async fn fetch_endpoint(
 /// it is appended to `platform.base_url` and each of
 /// `platform.fallback_base_urls`. Respects `Retry-After` headers on 429
 /// responses and applies exponential back-off on other errors.
+#[allow(dead_code)]
 pub async fn fetch_with_platform(
     url: &str,
     platform: &PlatformConfig,
@@ -222,8 +256,17 @@ pub async fn fetch_with_platform(
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
     let mut vars: HashMap<String, String> = HashMap::new();
     vars.insert("token".to_string(), token.to_string());
+    fetch_with_platform_vars(url, platform, &vars, max_retries, initial_delay).await
+}
 
-    let headers = build_headers(platform, &vars);
+async fn fetch_with_platform_vars(
+    url: &str,
+    platform: &PlatformConfig,
+    vars: &HashMap<String, String>,
+    max_retries: usize,
+    initial_delay: f64,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let headers = build_headers(platform, vars);
     let client = Client::builder()
         .default_headers(headers)
         .timeout(PLATFORM_REQUEST_TIMEOUT)
@@ -285,6 +328,9 @@ async fn run_pipeline_internal(
 {
     let mut vars: HashMap<String, String> = HashMap::new();
     vars.insert("username".to_string(), username.to_string());
+    if !token.is_empty() {
+        vars.insert("token".to_string(), token.to_string());
+    }
     let mut debug_steps = Vec::new();
 
     for (index, step) in platform.steps.iter().enumerate() {
@@ -299,7 +345,7 @@ async fn run_pipeline_internal(
             .into());
         }
 
-        let data = fetch_with_platform(&endpoint, platform, token, 5, 1.0).await?;
+        let data = fetch_with_platform_vars(&endpoint, platform, &vars, 5, 1.0).await?;
         let live_check_debug = step
             .live_check
             .as_ref()
