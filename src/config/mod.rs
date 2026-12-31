@@ -346,6 +346,90 @@ impl Config {
     pub fn config_path() -> std::path::PathBuf {
         app_config_dir().join("config.toml")
     }
+
+    pub fn ui_snapshot() -> server::ConfigSnapshot {
+        Self::ui_snapshot_from(&Self::get())
+    }
+
+    pub fn ui_snapshot_from(config: &Config) -> server::ConfigSnapshot {
+        let mut settings = Vec::new();
+        for key in ConfigKey::all()
+            .iter()
+            .filter(|key| key.category().is_none())
+        {
+            settings.push(setting_view(config, *key, "General"));
+        }
+        for category in ConfigCategory::all() {
+            let category_name = category.display_name();
+            for key in category.keys() {
+                settings.push(setting_view(config, *key, &category_name));
+            }
+        }
+        server::ConfigSnapshot {
+            path: Self::config_path().display().to_string(),
+            settings,
+        }
+    }
+}
+
+fn setting_view(config: &Config, key: ConfigKey, category: &str) -> server::ConfigSetting {
+    server::ConfigSetting {
+        key: key.as_str().to_string(),
+        category: category.to_string(),
+        description: config.get_description(key.as_str()),
+        value: config.get_value(key.as_str()),
+        default: config.get_default_string(key),
+        is_list: key.is_list(),
+    }
+}
+
+pub struct UiConfigBackend;
+
+impl UiConfigBackend {
+    fn commit(config: Config) -> Result<server::ConfigSnapshot, String> {
+        config.validate().map_err(|error| error.to_string())?;
+        config.save().map_err(|error| error.to_string())?;
+        Config::reload().map_err(|error| error.to_string())?;
+        Ok(Config::ui_snapshot())
+    }
+}
+
+impl server::ConfigBackend for UiConfigBackend {
+    fn snapshot(&self) -> server::ConfigSnapshot {
+        Config::ui_snapshot()
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<server::ConfigSnapshot, String> {
+        let mut config = Config::load().map_err(|error| error.to_string())?;
+        let value = if value.trim().is_empty() {
+            "none"
+        } else {
+            value
+        };
+        config
+            .set_value(key, value)
+            .map_err(|error| error.to_string())?;
+        Self::commit(config)
+    }
+
+    fn reset(&self, key: &str) -> Result<server::ConfigSnapshot, String> {
+        let mut config = Config::load().map_err(|error| error.to_string())?;
+        config.reset_key(key).map_err(|error| error.to_string())?;
+        Self::commit(config)
+    }
+
+    fn platforms(&self) -> Vec<server::PlatformInfo> {
+        let mut platforms: Vec<server::PlatformInfo> = crate::platform::PlatformConfig::load_all()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|platform| server::PlatformInfo {
+                id: platform.id,
+                name: platform.name,
+            })
+            .collect();
+        platforms.sort_by(|a, b| a.id.cmp(&b.id));
+        platforms
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +480,33 @@ mod readme_sync_tests {
             combined.as_slice(),
             ConfigKey::all(),
             "Config keys must appear in exactly one category or be a root field"
+        );
+    }
+
+    #[test]
+    fn ui_snapshot_covers_every_schema_key() {
+        let snapshot = Config::ui_snapshot_from(&Config::default());
+        let keys: Vec<&str> = snapshot
+            .settings
+            .iter()
+            .map(|setting| setting.key.as_str())
+            .collect();
+        let mut expected: Vec<&str> = ConfigKey::all()
+            .iter()
+            .filter(|key| key.category().is_none())
+            .map(|key| key.as_str())
+            .collect();
+        for category in ConfigCategory::all() {
+            expected.extend(category.keys().iter().map(|key| key.as_str()));
+        }
+        assert_eq!(keys, expected);
+        assert!(
+            snapshot
+                .settings
+                .iter()
+                .all(|setting| !setting.category.is_empty()
+                    && !setting.description.is_empty()
+                    && !setting.default.is_empty())
         );
     }
 

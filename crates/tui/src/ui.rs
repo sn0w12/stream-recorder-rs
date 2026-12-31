@@ -1,10 +1,14 @@
-use crate::app::{App, Connection, Page, clock, relative_future, relative_past};
+use crate::app::{
+    AddFlow, App, Connection, Page, clock, parse_monitors, relative_future, relative_past,
+};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState};
-use server::{EventKind, MonitorView, Phase};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+};
+use server::{ConfigSetting, EventKind, MonitorView, Phase};
 
 mod theme {
     use ratatui::style::Color;
@@ -28,6 +32,37 @@ pub enum Hit {
     Nav(Page),
     Monitor(usize),
     History(usize),
+    Config(usize),
+}
+
+enum ConfigRow {
+    Category(String),
+    Setting(usize),
+}
+
+fn config_rows(settings: &[ConfigSetting]) -> Vec<ConfigRow> {
+    let mut rows = Vec::new();
+    let mut current_category: Option<&str> = None;
+    for (index, setting) in settings.iter().enumerate() {
+        if current_category != Some(setting.category.as_str()) {
+            current_category = Some(setting.category.as_str());
+            rows.push(ConfigRow::Category(setting.category.clone()));
+        }
+        rows.push(ConfigRow::Setting(index));
+    }
+    rows
+}
+
+fn config_flat_index(rows: &[ConfigRow], setting_index: usize) -> usize {
+    rows.iter()
+        .position(|row| matches!(row, ConfigRow::Setting(index) if *index == setting_index))
+        .unwrap_or(0)
+}
+
+fn config_areas(content: Rect) -> (Rect, Rect) {
+    let [table, detail] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(content);
+    (table, detail)
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -53,7 +88,7 @@ fn body_areas(area: Rect) -> (Rect, Rect, Rect) {
 fn sidebar_areas(sidebar: Rect) -> (Rect, Rect, Rect) {
     let [brand, nav, overview] = Layout::vertical([
         Constraint::Length(4),
-        Constraint::Length(3),
+        Constraint::Length(4),
         Constraint::Min(0),
     ])
     .areas(sidebar);
@@ -108,6 +143,7 @@ pub fn hit_test(area: Rect, app: &App, column: u16, row: u16) -> Option<Hit> {
         return match (row - nav.y) as usize {
             0 => Some(Hit::Nav(Page::Status)),
             1 => Some(Hit::Nav(Page::History)),
+            2 => Some(Hit::Nav(Page::Config)),
             _ => None,
         };
     }
@@ -146,6 +182,28 @@ pub fn hit_test(area: Rect, app: &App, column: u16, row: u16) -> Option<Hit> {
             let index = (row - rows_top) as usize + offset;
             (index < app.events.len()).then_some(Hit::History(index))
         }
+        Page::Config => {
+            if app.config.settings.is_empty() {
+                return None;
+            }
+            let (table_area, _detail) = config_areas(content);
+            if !contains(table_area, column, row) || table_area.height <= 1 {
+                return None;
+            }
+            let rows_top = table_area.y + 1;
+            if row < rows_top {
+                return None;
+            }
+            let rows = config_rows(&app.config.settings);
+            let selected_row = config_flat_index(&rows, app.config_selected);
+            let visible_rows = table_area.height - 1;
+            let offset = scroll_offset(rows.len(), visible_rows, selected_row);
+            let index = (row - rows_top) as usize + offset;
+            match rows.get(index) {
+                Some(ConfigRow::Setting(setting)) => Some(Hit::Config(*setting)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -180,7 +238,11 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     ];
     frame.render_widget(Paragraph::new(brand_lines), brand);
 
-    let items = vec![ListItem::new("  Status"), ListItem::new("  History")];
+    let items = vec![
+        ListItem::new("  Status"),
+        ListItem::new("  History"),
+        ListItem::new("  Config"),
+    ];
     let list = List::new(items)
         .style(Style::default().fg(theme::MUTED))
         .highlight_style(
@@ -193,6 +255,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     state.select(Some(match app.page {
         Page::Status => 0,
         Page::History => 1,
+        Page::Config => 2,
     }));
     frame.render_stateful_widget(list, nav, &mut state);
 
@@ -268,6 +331,20 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App) {
             render_header(frame, header, "History", "event history, newest first", app);
             render_history(frame, content, app);
         }
+        Page::Config => {
+            let subtitle = if app.config.path.is_empty() {
+                "settings"
+            } else {
+                app.config.path.as_str()
+            };
+            render_header(frame, header, "Config", subtitle, app);
+            render_config(frame, content, app);
+        }
+    }
+    if app.monitor_editor.is_some() {
+        render_monitor_popup(frame, frame.area(), app);
+    } else if app.editing.is_some() {
+        render_edit_popup(frame, frame.area(), app);
     }
 }
 
@@ -468,13 +545,434 @@ fn render_history(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(table, area, &mut state);
 }
 
+fn render_config(frame: &mut Frame, area: Rect, app: &App) {
+    if app.config.settings.is_empty() {
+        let message = match &app.connection {
+            Connection::Connected => "No settings available.".to_string(),
+            Connection::Waiting(reason) => format!(
+                "Waiting for a running stream-recorder instance...\n\n{}",
+                reason
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(theme::MUTED))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    let (table_area, detail_area) = config_areas(area);
+    if table_area.width == 0 || table_area.height <= 1 {
+        return;
+    }
+    let rows_model = config_rows(&app.config.settings);
+    let rows = rows_model.iter().map(|row| match row {
+        ConfigRow::Category(name) => Row::new(vec![
+            Cell::from(format!(" {}", name)).style(
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Cell::from(""),
+            Cell::from(""),
+        ]),
+        ConfigRow::Setting(index) => {
+            let setting = &app.config.settings[*index];
+            let modified = setting.value != setting.default;
+            let editing_text = app
+                .editing
+                .as_ref()
+                .filter(|editing| editing.key == setting.key)
+                .map(|editing| editing.input.text());
+            let editing = editing_text.is_some();
+            let value = if let Some(text) = editing_text {
+                text
+            } else if setting.key == "monitors" {
+                let entries = parse_monitors(&setting.value);
+                if entries.is_empty() {
+                    "none".to_string()
+                } else {
+                    format!("{} configured", entries.len())
+                }
+            } else {
+                setting.value.clone()
+            };
+            Row::new(vec![
+                Cell::from(setting.key.clone()).style(Style::default().fg(theme::TEXT)),
+                Cell::from(value).style(if modified || editing {
+                    Style::default().fg(theme::ACCENT)
+                } else {
+                    Style::default().fg(theme::TEXT)
+                }),
+                Cell::from(setting.default.clone()).style(Style::default().fg(theme::MUTED)),
+            ])
+        }
+    });
+    let header = Row::new(vec!["SETTING", "VALUE", "DEFAULT"]).style(
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::BOLD),
+    );
+    let widths = [
+        Constraint::Length(30),
+        Constraint::Min(20),
+        Constraint::Length(20),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(Style::default().bg(theme::SELECTION));
+    let mut state = TableState::default();
+    state.select(Some(config_flat_index(&rows_model, app.config_selected)));
+    frame.render_stateful_widget(table, table_area, &mut state);
+
+    if let Some(setting) = app.selected_setting() {
+        let modified = setting.value != setting.default;
+        let mut meta = vec![
+            Span::styled("default ", Style::default().fg(theme::MUTED)),
+            Span::styled(setting.default.clone(), Style::default().fg(theme::TEXT)),
+        ];
+        if setting.key == "monitors" {
+            meta.push(Span::styled(
+                "   monitor editor",
+                Style::default().fg(theme::CYAN),
+            ));
+        } else if setting.is_list {
+            meta.push(Span::styled("   list", Style::default().fg(theme::CYAN)));
+        }
+        if modified {
+            meta.push(Span::styled(
+                "   modified",
+                Style::default().fg(theme::ACCENT),
+            ));
+        }
+        let mut lines = vec![
+            Line::from(Span::styled(
+                setting.description.clone(),
+                Style::default().fg(theme::TEXT),
+            )),
+            Line::from(meta),
+        ];
+        if let Some(notice) = &app.config_notice {
+            lines.push(Line::from(Span::styled(
+                notice.clone(),
+                Style::default().fg(theme::RED),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(Style::default().bg(theme::BG))
+                .wrap(Wrap { trim: true }),
+            detail_area,
+        );
+    }
+}
+
+fn render_edit_popup(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(editing) = app.editing.as_ref() else {
+        return;
+    };
+    let width = area.width.saturating_sub(8).clamp(40, 84).min(area.width);
+    let height = 9.min(area.height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let x = area.x + (area.width - width) / 2;
+    let y = area.y + (area.height - height) / 2;
+    let popup = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::PANEL));
+    let inner = inset(block.inner(popup), 1, 1, 0, 0);
+    frame.render_widget(block, popup);
+    let [
+        title_area,
+        desc_area,
+        input_area,
+        error_area,
+        hints_area,
+        _rest,
+    ] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+
+    let description = app
+        .config
+        .settings
+        .iter()
+        .find(|setting| setting.key == editing.key)
+        .map(|setting| setting.description.clone())
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("edit ", Style::default().fg(theme::MUTED)),
+            Span::styled(
+                editing.key.clone(),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        title_area,
+    );
+    frame.render_widget(
+        Paragraph::new(description)
+            .style(Style::default().fg(theme::MUTED))
+            .wrap(Wrap { trim: true }),
+        desc_area,
+    );
+    let text = editing.input.text();
+    let input_line = if text.is_empty() {
+        Line::from(vec![
+            Span::styled("› ", Style::default().fg(theme::ACCENT)),
+            Span::styled("none", Style::default().fg(theme::MUTED)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("› ", Style::default().fg(theme::ACCENT)),
+            Span::styled(text, Style::default().fg(theme::TEXT)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(input_line), input_area);
+    let cursor_x = input_area
+        .x
+        .saturating_add(2)
+        .saturating_add(editing.input.cursor as u16)
+        .min(
+            input_area
+                .x
+                .saturating_add(input_area.width.saturating_sub(1)),
+        );
+    frame.set_cursor_position(Position::new(cursor_x, input_area.y));
+    if let Some(error) = &app.edit_error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(theme::RED),
+            ))),
+            error_area,
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "enter save  esc cancel  empty clears",
+            Style::default().fg(theme::MUTED),
+        ))),
+        hints_area,
+    );
+}
+
+fn render_monitor_popup(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(editor) = app.monitor_editor.as_ref() else {
+        return;
+    };
+    let width = area.width.saturating_sub(10).clamp(44, 78).min(area.width);
+    let height = area.height.saturating_sub(4).clamp(10, 16).min(area.height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let x = area.x + (area.width - width) / 2;
+    let y = area.y + (area.height - height) / 2;
+    let popup = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::PANEL));
+    let inner = inset(block.inner(popup), 1, 1, 0, 0);
+    frame.render_widget(block, popup);
+    let [title_area, list_area, input_area, error_area, hints_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let subtitle = match &editor.adding {
+        Some(AddFlow::PickPlatform { .. }) => "choose a platform".to_string(),
+        Some(AddFlow::Username { platform, .. }) => format!("add a {} monitor", platform),
+        Some(AddFlow::FreeForm(_)) => "platform_id:username".to_string(),
+        None => "platform_id:username entries".to_string(),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "monitors",
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", subtitle), Style::default().fg(theme::MUTED)),
+        ])),
+        title_area,
+    );
+
+    if let Some(AddFlow::PickPlatform { selected }) = &editor.adding {
+        let items: Vec<ListItem> = editor
+            .platforms
+            .iter()
+            .map(|platform| {
+                let mut spans = vec![
+                    Span::raw("  "),
+                    Span::styled(platform.id.clone(), Style::default().fg(theme::ACCENT)),
+                ];
+                if !platform.name.is_empty() && platform.name != platform.id {
+                    spans.push(Span::styled(
+                        format!("  {}", platform.name),
+                        Style::default().fg(theme::MUTED),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        if items.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "No platforms installed.",
+                    Style::default().fg(theme::MUTED),
+                )),
+                list_area,
+            );
+        } else {
+            let list = List::new(items).highlight_style(Style::default().bg(theme::SELECTION));
+            let mut state = ListState::default();
+            state.select(Some((*selected).min(editor.platforms.len() - 1)));
+            frame.render_stateful_widget(list, list_area, &mut state);
+        }
+    } else if editor.entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No monitors configured. Press a to add one.",
+                Style::default().fg(theme::MUTED),
+            )),
+            list_area,
+        );
+    } else {
+        let items: Vec<ListItem> = editor
+            .entries
+            .iter()
+            .map(|entry| {
+                let line = match entry.split_once(':') {
+                    Some((platform, username)) => Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(platform.to_string(), Style::default().fg(theme::ACCENT)),
+                        Span::styled(":", Style::default().fg(theme::MUTED)),
+                        Span::styled(username.to_string(), Style::default().fg(theme::TEXT)),
+                    ]),
+                    None => Line::from(Span::styled(
+                        format!("  {}", entry),
+                        Style::default().fg(theme::TEXT),
+                    )),
+                };
+                ListItem::new(line)
+            })
+            .collect();
+        let list = List::new(items).highlight_style(Style::default().bg(theme::SELECTION));
+        let mut state = ListState::default();
+        state.select(Some(editor.selected));
+        frame.render_stateful_widget(list, list_area, &mut state);
+    }
+
+    match &editor.adding {
+        Some(AddFlow::Username { platform, input }) => {
+            let text = input.text();
+            let value_span = if text.is_empty() {
+                Span::styled("username", Style::default().fg(theme::MUTED))
+            } else {
+                Span::styled(text, Style::default().fg(theme::TEXT))
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("new › ", Style::default().fg(theme::ACCENT)),
+                    Span::styled(platform.clone(), Style::default().fg(theme::ACCENT)),
+                    Span::styled(":", Style::default().fg(theme::MUTED)),
+                    value_span,
+                ])),
+                input_area,
+            );
+            let prefix = 6 + platform.chars().count() as u16 + 1;
+            let cursor_x = input_area
+                .x
+                .saturating_add(prefix)
+                .saturating_add(input.cursor as u16)
+                .min(
+                    input_area
+                        .x
+                        .saturating_add(input_area.width.saturating_sub(1)),
+                );
+            frame.set_cursor_position(Position::new(cursor_x, input_area.y));
+        }
+        Some(AddFlow::FreeForm(input)) => {
+            let text = input.text();
+            let line = if text.is_empty() {
+                Line::from(vec![
+                    Span::styled("new › ", Style::default().fg(theme::ACCENT)),
+                    Span::styled("platform_id:username", Style::default().fg(theme::MUTED)),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("new › ", Style::default().fg(theme::ACCENT)),
+                    Span::styled(text, Style::default().fg(theme::TEXT)),
+                ])
+            };
+            frame.render_widget(Paragraph::new(line), input_area);
+            let cursor_x = input_area
+                .x
+                .saturating_add(6)
+                .saturating_add(input.cursor as u16)
+                .min(
+                    input_area
+                        .x
+                        .saturating_add(input_area.width.saturating_sub(1)),
+                );
+            frame.set_cursor_position(Position::new(cursor_x, input_area.y));
+        }
+        _ => {}
+    }
+
+    if let Some(error) = &editor.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(theme::RED),
+            ))),
+            error_area,
+        );
+    }
+
+    let hints = match &editor.adding {
+        Some(AddFlow::PickPlatform { .. }) => "j/k choose  enter select  esc cancel",
+        Some(AddFlow::Username { .. } | AddFlow::FreeForm(_)) => "enter add  esc cancel",
+        None => "a add  d remove  enter save  esc cancel",
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hints,
+            Style::default().fg(theme::MUTED),
+        ))),
+        hints_area,
+    );
+}
+
 fn kind_style(kind: EventKind) -> Style {
     let color = match kind {
         EventKind::Error => theme::RED,
         EventKind::Live => theme::ACCENT,
         EventKind::Recording => theme::GREEN,
         EventKind::Continuation => theme::YELLOW,
-        EventKind::PostProcess => theme::CYAN,
+        EventKind::PostProcess | EventKind::Config => theme::CYAN,
         EventKind::App | EventKind::Monitor => theme::MUTED,
     };
     Style::default().fg(color)
@@ -490,6 +988,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = match app.page {
         Page::Status => " Tab page  j/k select  q quit",
         Page::History => " Tab page  j/k scroll  g/G ends  q quit",
+        Page::Config => " Tab page  enter edit  r reset  q quit",
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -530,6 +1029,38 @@ mod tests {
             .collect::<String>()
     }
 
+    fn sample_config() -> server::ConfigSnapshot {
+        server::ConfigSnapshot {
+            path: "config.toml".to_string(),
+            settings: vec![
+                ConfigSetting {
+                    key: "fetch_interval".to_string(),
+                    category: "Monitoring".to_string(),
+                    description: "How often monitors are fetched".to_string(),
+                    value: "2m".to_string(),
+                    default: "2m".to_string(),
+                    is_list: false,
+                },
+                ConfigSetting {
+                    key: "monitors".to_string(),
+                    category: "Monitoring".to_string(),
+                    description: "List of platform_id:username to monitor".to_string(),
+                    value: "twitch:alice".to_string(),
+                    default: "none".to_string(),
+                    is_list: true,
+                },
+                ConfigSetting {
+                    key: "max_upload_retries".to_string(),
+                    category: "Uploads".to_string(),
+                    description: "Maximum number of upload retries".to_string(),
+                    value: "3".to_string(),
+                    default: "3".to_string(),
+                    is_list: false,
+                },
+            ],
+        }
+    }
+
     fn sample_app() -> App {
         let mut app = App::new();
         app.apply_snapshot(Snapshot {
@@ -543,6 +1074,17 @@ mod tests {
                 message: "Went live".to_string(),
             }],
             config_error: None,
+            config: sample_config(),
+            platforms: vec![
+                server::PlatformInfo {
+                    id: "kick".to_string(),
+                    name: "Kick".to_string(),
+                },
+                server::PlatformInfo {
+                    id: "twitch".to_string(),
+                    name: "Twitch".to_string(),
+                },
+            ],
         });
         app.set_connected();
         app
@@ -565,6 +1107,195 @@ mod tests {
         let screen = screen(&app);
         assert!(screen.contains("History"));
         assert!(screen.contains("Went live"));
+    }
+
+    #[test]
+    fn renders_config_page_from_snapshot() {
+        let mut app = sample_app();
+        app.page = Page::Config;
+        let screen = screen(&app);
+        assert!(screen.contains("Config"));
+        assert!(screen.contains("fetch_interval"));
+        assert!(screen.contains("Monitoring"));
+        assert!(screen.contains("Uploads"));
+        assert!(screen.contains("How often monitors are fetched"));
+    }
+
+    #[test]
+    fn config_edit_applies_text() {
+        let mut app = sample_app();
+        app.page = Page::Config;
+        let area = Rect::new(0, 0, 110, 24);
+        let mut config_hit = false;
+        for row in 0..area.height {
+            for column in 0..area.width {
+                if let Some(Hit::Config(1)) = hit_test(area, &app, column, row) {
+                    config_hit = true;
+                }
+            }
+        }
+        assert!(config_hit);
+        app.select(Page::Config, 0);
+        let enter = ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        );
+        assert!(app.on_key(enter).is_none());
+        assert!(app.editing.is_some());
+        for character in ['3', '0', 's'] {
+            let key = ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Char(character),
+                ratatui::crossterm::event::KeyModifiers::NONE,
+            );
+            app.on_key(key);
+        }
+        let action = app.on_key(enter);
+        match action {
+            Some(crate::app::Action::SetConfig { key, value }) => {
+                assert_eq!(key, "fetch_interval");
+                assert_eq!(value, "2m30s");
+            }
+            _ => panic!("expected set config action"),
+        }
+    }
+
+    fn press(
+        app: &mut App,
+        code: ratatui::crossterm::event::KeyCode,
+    ) -> Option<crate::app::Action> {
+        app.on_key(ratatui::crossterm::event::KeyEvent::new(
+            code,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ))
+    }
+
+    #[test]
+    fn editing_none_value_starts_empty() {
+        let mut app = sample_app();
+        app.config.settings.push(ConfigSetting {
+            key: "stream_reconnect_delay".to_string(),
+            category: "Monitoring".to_string(),
+            description: "How long to wait for a continuation".to_string(),
+            value: "none".to_string(),
+            default: "none".to_string(),
+            is_list: false,
+        });
+        app.page = Page::Config;
+        app.select(Page::Config, 3);
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        assert_eq!(app.editing.as_ref().unwrap().input.text(), "");
+        for character in "30s".chars() {
+            press(
+                &mut app,
+                ratatui::crossterm::event::KeyCode::Char(character),
+            );
+        }
+        match press(&mut app, ratatui::crossterm::event::KeyCode::Enter) {
+            Some(crate::app::Action::SetConfig { key, value }) => {
+                assert_eq!(key, "stream_reconnect_delay");
+                assert_eq!(value, "30s");
+            }
+            _ => panic!("expected set config action"),
+        }
+    }
+
+    #[test]
+    fn monitor_editor_adds_removes_and_saves() {
+        let mut app = sample_app();
+        app.page = Page::Config;
+        app.select(Page::Config, 1);
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        assert_eq!(
+            app.monitor_editor.as_ref().unwrap().entries,
+            vec!["twitch:alice".to_string()]
+        );
+
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('a'));
+        assert!(matches!(
+            app.monitor_editor.as_ref().unwrap().adding,
+            Some(crate::app::AddFlow::PickPlatform { selected: 0 })
+        ));
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('j'));
+        assert!(matches!(
+            app.monitor_editor.as_ref().unwrap().adding,
+            Some(crate::app::AddFlow::PickPlatform { selected: 1 })
+        ));
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        match &app.monitor_editor.as_ref().unwrap().adding {
+            Some(crate::app::AddFlow::Username { platform, .. }) => {
+                assert_eq!(platform, "twitch");
+            }
+            _ => panic!("expected username entry"),
+        }
+        press(&mut app, ratatui::crossterm::event::KeyCode::Esc);
+        assert!(app.monitor_editor.as_ref().unwrap().adding.is_none());
+
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('a'));
+        press(&mut app, ratatui::crossterm::event::KeyCode::Enter);
+        for character in "bob".chars() {
+            press(
+                &mut app,
+                ratatui::crossterm::event::KeyCode::Char(character),
+            );
+        }
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        assert_eq!(
+            app.monitor_editor.as_ref().unwrap().entries,
+            vec!["twitch:alice".to_string(), "kick:bob".to_string()]
+        );
+
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('a'));
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('j'));
+        press(&mut app, ratatui::crossterm::event::KeyCode::Enter);
+        for character in "alice".chars() {
+            press(
+                &mut app,
+                ratatui::crossterm::event::KeyCode::Char(character),
+            );
+        }
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        assert!(app.monitor_editor.as_ref().unwrap().adding.is_some());
+        assert!(app.monitor_editor.as_ref().unwrap().error.is_some());
+        press(&mut app, ratatui::crossterm::event::KeyCode::Esc);
+        assert!(app.monitor_editor.as_ref().unwrap().adding.is_none());
+
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('d'));
+        assert_eq!(
+            app.monitor_editor.as_ref().unwrap().entries,
+            vec!["twitch:alice".to_string()]
+        );
+        match press(&mut app, ratatui::crossterm::event::KeyCode::Enter) {
+            Some(crate::app::Action::SetConfig { key, value }) => {
+                assert_eq!(key, "monitors");
+                assert_eq!(value, "twitch:alice");
+            }
+            _ => panic!("expected set monitors action"),
+        }
+    }
+
+    #[test]
+    fn monitor_editor_falls_back_to_free_form_without_platforms() {
+        let mut app = sample_app();
+        app.platforms.clear();
+        app.page = Page::Config;
+        app.select(Page::Config, 1);
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        press(&mut app, ratatui::crossterm::event::KeyCode::Char('a'));
+        assert!(matches!(
+            app.monitor_editor.as_ref().unwrap().adding,
+            Some(crate::app::AddFlow::FreeForm(_))
+        ));
+        for character in "custom:user".chars() {
+            press(
+                &mut app,
+                ratatui::crossterm::event::KeyCode::Char(character),
+            );
+        }
+        assert!(press(&mut app, ratatui::crossterm::event::KeyCode::Enter).is_none());
+        assert_eq!(
+            app.monitor_editor.as_ref().unwrap().entries,
+            vec!["twitch:alice".to_string(), "custom:user".to_string()]
+        );
     }
 
     #[test]

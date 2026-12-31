@@ -422,7 +422,14 @@ async fn run_recording(platforms: &[PlatformConfig], cli_token: Option<String>) 
     print_startup_info(platforms).await;
 
     let reporter = server::Reporter::new();
-    let _server_guard = match server::serve(reporter.clone(), server::default_endpoint_path()).await
+    reporter.set_config(Config::ui_snapshot());
+    let config_backend = std::sync::Arc::new(config::UiConfigBackend);
+    let _server_guard = match server::serve(
+        reporter.clone(),
+        server::default_endpoint_path(),
+        config_backend,
+    )
+    .await
     {
         Ok(guard) => Some(guard),
         Err(error) => {

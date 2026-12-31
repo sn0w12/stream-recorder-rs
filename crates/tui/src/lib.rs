@@ -1,7 +1,7 @@
 mod app;
 mod ui;
 
-use app::App;
+use app::{Action, App};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent, KeyEvent, MouseButton,
     MouseEvent, MouseEventKind,
@@ -94,7 +94,11 @@ async fn run_loop(
         tokio::select! {
             input = input_rx.recv() => {
                 match input {
-                    Some(Input::Key(key)) => app.on_key(key),
+                    Some(Input::Key(key)) => {
+                        if let Some(action) = app.on_key(key) {
+                            handle_action(&mut app, &mut client, action).await;
+                        }
+                    }
                     Some(Input::Mouse(mouse)) => {
                         let size = terminal.size()?;
                         let area = Rect::new(0, 0, size.width, size.height);
@@ -126,6 +130,9 @@ async fn run_loop(
 }
 
 fn handle_mouse(app: &mut App, area: Rect, mouse: MouseEvent) {
+    if app.editing.is_some() || app.monitor_editor.is_some() {
+        return;
+    }
     match mouse.kind {
         MouseEventKind::ScrollDown => app.scroll(1),
         MouseEventKind::ScrollUp => app.scroll(-1),
@@ -134,10 +141,34 @@ fn handle_mouse(app: &mut App, area: Rect, mouse: MouseEvent) {
                 Some(ui::Hit::Nav(page)) => app.page = page,
                 Some(ui::Hit::Monitor(index)) => app.select(app::Page::Status, index),
                 Some(ui::Hit::History(index)) => app.select(app::Page::History, index),
+                Some(ui::Hit::Config(index)) => app.select(app::Page::Config, index),
                 None => {}
             }
         }
         _ => {}
+    }
+}
+
+async fn handle_action(app: &mut App, client: &mut Option<Client>, action: Action) {
+    let Some(active) = client.as_ref() else {
+        let message = "not connected to a running instance".to_string();
+        match action {
+            Action::SetConfig { .. } => app.edit_error = Some(message),
+            Action::ResetConfig { .. } => app.config_notice = Some(message),
+        }
+        return;
+    };
+    match action {
+        Action::SetConfig { key, value } => match active.set_config(&key, &value).await {
+            Ok(snapshot) => app.apply_config(snapshot),
+            Err(server::ClientError::Rejected(message)) => app.reject_action(message),
+            Err(error) => app.reject_action(error.to_string()),
+        },
+        Action::ResetConfig { key } => match active.reset_config(&key).await {
+            Ok(snapshot) => app.apply_config(snapshot),
+            Err(server::ClientError::Rejected(message)) => app.config_notice = Some(message),
+            Err(error) => app.config_notice = Some(error.to_string()),
+        },
     }
 }
 

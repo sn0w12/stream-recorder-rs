@@ -1,19 +1,31 @@
-use crate::model::{Endpoint, ServerEvent};
+use crate::model::{ApiError, ConfigSnapshot, Endpoint, EventKind, PlatformInfo, ServerEvent};
 use crate::reporter::Reporter;
+use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
+use serde::Deserialize;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
+
+pub trait ConfigBackend: Send + Sync {
+    fn snapshot(&self) -> ConfigSnapshot;
+    fn set(&self, key: &str, value: &str) -> Result<ConfigSnapshot, String>;
+    fn reset(&self, key: &str) -> Result<ConfigSnapshot, String>;
+    fn platforms(&self) -> Vec<PlatformInfo> {
+        Vec::new()
+    }
+}
 
 pub struct ServerGuard {
     endpoint_path: PathBuf,
@@ -39,9 +51,14 @@ impl Drop for ServerGuard {
 struct AppState {
     token: String,
     reporter: Reporter,
+    config: Arc<dyn ConfigBackend>,
 }
 
-pub async fn serve(reporter: Reporter, endpoint_path: PathBuf) -> std::io::Result<ServerGuard> {
+pub async fn serve(
+    reporter: Reporter,
+    endpoint_path: PathBuf,
+    config: Arc<dyn ConfigBackend>,
+) -> std::io::Result<ServerGuard> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let token = format!(
@@ -58,13 +75,18 @@ pub async fn serve(reporter: Reporter, endpoint_path: PathBuf) -> std::io::Resul
         },
     )?;
 
+    reporter.set_platforms(config.platforms());
     let state = AppState {
         token: token.clone(),
         reporter,
+        config,
     };
     let app = Router::new()
         .route("/snapshot", get(snapshot_handler))
         .route("/events", get(events_handler))
+        .route("/config", get(config_handler))
+        .route("/config/set", post(set_config_handler))
+        .route("/config/reset", post(reset_config_handler))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state);
 
@@ -108,8 +130,65 @@ async fn require_auth(State(state): State<AppState>, request: Request, next: Nex
     }
 }
 
-async fn snapshot_handler(State(state): State<AppState>) -> axum::Json<crate::Snapshot> {
-    axum::Json(state.reporter.snapshot())
+async fn snapshot_handler(State(state): State<AppState>) -> Json<crate::Snapshot> {
+    Json(state.reporter.snapshot())
+}
+
+async fn config_handler(State(state): State<AppState>) -> Json<ConfigSnapshot> {
+    Json(state.reporter.snapshot().config)
+}
+
+#[derive(Deserialize)]
+struct SetConfigRequest {
+    key: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct ResetConfigRequest {
+    key: String,
+}
+
+type ConfigResponse = Result<Json<ConfigSnapshot>, (StatusCode, Json<ApiError>)>;
+
+fn rejected(message: String) -> (StatusCode, Json<ApiError>) {
+    (StatusCode::BAD_REQUEST, Json(ApiError { error: message }))
+}
+
+async fn set_config_handler(
+    State(state): State<AppState>,
+    Json(request): Json<SetConfigRequest>,
+) -> ConfigResponse {
+    match state.config.set(&request.key, &request.value) {
+        Ok(snapshot) => {
+            state.reporter.set_config(snapshot.clone());
+            state.reporter.event(
+                EventKind::Config,
+                None,
+                format!("Updated setting {}", request.key),
+            );
+            Ok(Json(snapshot))
+        }
+        Err(error) => Err(rejected(error)),
+    }
+}
+
+async fn reset_config_handler(
+    State(state): State<AppState>,
+    Json(request): Json<ResetConfigRequest>,
+) -> ConfigResponse {
+    match state.config.reset(&request.key) {
+        Ok(snapshot) => {
+            state.reporter.set_config(snapshot.clone());
+            state.reporter.event(
+                EventKind::Config,
+                None,
+                format!("Reset setting {} to default", request.key),
+            );
+            Ok(Json(snapshot))
+        }
+        Err(error) => Err(rejected(error)),
+    }
 }
 
 fn sse_event(payload: ServerEvent) -> Event {

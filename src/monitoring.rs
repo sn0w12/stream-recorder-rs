@@ -85,6 +85,7 @@ impl MonitorSupervisor {
                 if self.last_reload_error.take().is_some() {
                     self.reporter.set_config_error(None);
                 }
+                self.reporter.set_config(Config::ui_snapshot());
                 let monitors = config.get_monitors();
                 let now = Instant::now();
                 let monitor_exited = self

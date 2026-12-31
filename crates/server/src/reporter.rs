@@ -1,4 +1,4 @@
-use crate::model::{Event, EventKind, MonitorView, Snapshot, Update};
+use crate::model::{ConfigSnapshot, Event, EventKind, MonitorView, PlatformInfo, Snapshot, Update};
 use chrono::Utc;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,6 +12,8 @@ struct Inner {
     events: VecDeque<Event>,
     next_event_id: u64,
     config_error: Option<String>,
+    config: ConfigSnapshot,
+    platforms: Vec<PlatformInfo>,
     started_at: chrono::DateTime<Utc>,
     sender: broadcast::Sender<Update>,
 }
@@ -36,6 +38,8 @@ impl Reporter {
                 events: VecDeque::new(),
                 next_event_id: 1,
                 config_error: None,
+                config: ConfigSnapshot::default(),
+                platforms: Vec::new(),
                 started_at: Utc::now(),
                 sender,
             })),
@@ -57,6 +61,8 @@ impl Reporter {
             monitors: inner.monitors.values().cloned().collect(),
             events: inner.events.iter().cloned().collect(),
             config_error: inner.config_error.clone(),
+            config: inner.config.clone(),
+            platforms: inner.platforms.clone(),
         }
     }
 
@@ -113,5 +119,23 @@ impl Reporter {
         let mut inner = self.lock();
         inner.config_error = message.clone();
         let _ = inner.sender.send(Update::ConfigError { message });
+    }
+
+    pub fn set_config(&self, config: ConfigSnapshot) {
+        let mut inner = self.lock();
+        if inner.config == config {
+            return;
+        }
+        inner.config = config.clone();
+        let _ = inner.sender.send(Update::Config { config });
+    }
+
+    pub fn set_platforms(&self, platforms: Vec<PlatformInfo>) {
+        let mut inner = self.lock();
+        if inner.platforms == platforms {
+            return;
+        }
+        inner.platforms = platforms.clone();
+        let _ = inner.sender.send(Update::Platforms { platforms });
     }
 }

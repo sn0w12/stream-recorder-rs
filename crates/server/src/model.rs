@@ -73,6 +73,7 @@ pub enum EventKind {
     Recording,
     Continuation,
     PostProcess,
+    Config,
     Error,
 }
 
@@ -85,9 +86,37 @@ impl EventKind {
             EventKind::Recording => "recording",
             EventKind::Continuation => "continuation",
             EventKind::PostProcess => "postprocess",
+            EventKind::Config => "config",
             EventKind::Error => "error",
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    pub path: String,
+    pub settings: Vec<ConfigSetting>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSetting {
+    pub key: String,
+    pub category: String,
+    pub description: String,
+    pub value: String,
+    pub default: String,
+    pub is_list: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +134,8 @@ pub struct Snapshot {
     pub monitors: Vec<MonitorView>,
     pub events: Vec<Event>,
     pub config_error: Option<String>,
+    pub config: ConfigSnapshot,
+    pub platforms: Vec<PlatformInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,6 +145,8 @@ pub enum Update {
     MonitorRemoved { monitor: String },
     Event { event: Event },
     ConfigError { message: Option<String> },
+    Config { config: ConfigSnapshot },
+    Platforms { platforms: Vec<PlatformInfo> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
