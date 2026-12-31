@@ -230,7 +230,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let brand_lines = vec![
         Line::from(""),
         Line::from(vec![Span::styled(
-            "stream-recorder",
+            "  stream-recorder",
             Style::default()
                 .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
