@@ -30,6 +30,8 @@ fs2 = "0.4"
 walkdir = "2.5"
 paste = "1.0"
 apto = { path = "crates/apto" }
+server = { path = "crates/server" }
+tui = { path = "crates/tui" }
 semver = "1.0"
 handlebars = "6.4.0"
 upio = { git = "https://github.com/sn0w12/upio", rev = "bc857b4f0800afa2d94e26d2aa44b7a387afea55" }

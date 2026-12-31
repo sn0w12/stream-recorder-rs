@@ -4,12 +4,18 @@ use crate::stream::messages::send_program_error_webhook;
 use crate::stream::monitor::monitor_stream;
 use crate::utils::split_monitor_reference;
 use anyhow::Result;
+use chrono::Utc;
+use server::{EventKind, MonitorView, Phase, Reporter};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 const MONITOR_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+fn retry_time(delay: Duration) -> chrono::DateTime<Utc> {
+    Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default()
+}
 
 enum MonitorFailure {
     Retryable(Instant),
@@ -18,8 +24,8 @@ enum MonitorFailure {
 
 enum SpawnOutcome {
     Started(JoinHandle<()>),
-    RetryableFailure,
-    PermanentFailure,
+    RetryableFailure(String),
+    PermanentFailure(String),
 }
 
 pub struct MonitorSupervisor {
@@ -29,10 +35,15 @@ pub struct MonitorSupervisor {
     failed_monitors: HashMap<String, MonitorFailure>,
     last_monitors: Vec<String>,
     last_reload_error: Option<String>,
+    reporter: Reporter,
 }
 
 impl MonitorSupervisor {
-    pub fn new(platforms: Vec<PlatformConfig>, cli_token: Option<String>) -> Self {
+    pub fn new(
+        platforms: Vec<PlatformConfig>,
+        cli_token: Option<String>,
+        reporter: Reporter,
+    ) -> Self {
         Self {
             platforms,
             cli_token,
@@ -40,6 +51,7 @@ impl MonitorSupervisor {
             failed_monitors: HashMap::new(),
             last_monitors: Vec::new(),
             last_reload_error: None,
+            reporter,
         }
     }
 
@@ -70,7 +82,9 @@ impl MonitorSupervisor {
     async fn reload_and_reconcile(&mut self) {
         match Config::reload() {
             Ok(config) => {
-                self.last_reload_error = None;
+                if self.last_reload_error.take().is_some() {
+                    self.reporter.set_config_error(None);
+                }
                 let monitors = config.get_monitors();
                 let now = Instant::now();
                 let monitor_exited = self
@@ -106,6 +120,12 @@ impl MonitorSupervisor {
                 eprintln!("Error reloading config: {}", message);
                 if self.last_reload_error.as_deref() != Some(message.as_str()) {
                     self.last_reload_error = Some(message.clone());
+                    self.reporter.set_config_error(Some(message.clone()));
+                    self.reporter.event(
+                        EventKind::Error,
+                        None,
+                        format!("Config reload failed: {}", message),
+                    );
                     let config = Config::get();
                     send_program_error_webhook(
                         config.get_discord_webhook_url().as_deref(),
@@ -133,10 +153,26 @@ impl MonitorSupervisor {
                 && let Some(handle) = self.active_monitors.remove(&monitor)
             {
                 handle.abort();
+                let reason = if exited {
+                    "Monitor task exited unexpectedly"
+                } else {
+                    "Monitor stopped (removed from config)"
+                };
+                self.reporter
+                    .event(EventKind::Monitor, Some(&monitor), reason);
+                self.reporter.remove_monitor(&monitor);
             }
         }
-        self.failed_monitors
-            .retain(|monitor, _| desired_set.contains(monitor));
+        let dropped_failed: Vec<String> = self
+            .failed_monitors
+            .keys()
+            .filter(|monitor| !desired_set.contains(*monitor))
+            .cloned()
+            .collect();
+        for monitor in dropped_failed {
+            self.failed_monitors.remove(&monitor);
+            self.reporter.remove_monitor(&monitor);
+        }
 
         let spawn_delay = Config::get().get_monitor_spawn_delay();
         for monitor in &desired_monitors {
@@ -149,20 +185,48 @@ impl MonitorSupervisor {
                 _ => {}
             }
 
+            let (platform_id, username) = match split_monitor_reference(monitor) {
+                Ok(pair) => pair,
+                Err(_) => (String::new(), monitor.clone()),
+            };
+            let mut view = MonitorView::new(platform_id, username);
+            view.monitor = monitor.clone();
+            self.reporter.upsert_monitor(view);
+
             match self.spawn_monitor_task(monitor).await {
                 SpawnOutcome::Started(handle) => {
                     self.failed_monitors.remove(monitor);
                     self.active_monitors.insert(monitor.clone(), handle);
+                    self.reporter
+                        .event(EventKind::Monitor, Some(monitor), "Monitor started");
                 }
-                SpawnOutcome::RetryableFailure => {
+                SpawnOutcome::RetryableFailure(message) => {
+                    let retry_at = retry_time(MONITOR_RETRY_DELAY);
                     self.failed_monitors.insert(
                         monitor.clone(),
                         MonitorFailure::Retryable(Instant::now() + MONITOR_RETRY_DELAY),
                     );
+                    self.reporter.update_monitor(monitor, |view| {
+                        view.phase = Phase::Retrying;
+                        view.next_check_at = Some(retry_at);
+                        view.error = Some(message.clone());
+                    });
+                    self.reporter.event(
+                        EventKind::Monitor,
+                        Some(monitor),
+                        format!("Monitor will retry: {}", message),
+                    );
                 }
-                SpawnOutcome::PermanentFailure => {
+                SpawnOutcome::PermanentFailure(message) => {
                     self.failed_monitors
                         .insert(monitor.clone(), MonitorFailure::Permanent);
+                    self.reporter.update_monitor(monitor, |view| {
+                        view.phase = Phase::Failed;
+                        view.next_check_at = None;
+                        view.error = Some(message.clone());
+                    });
+                    self.reporter
+                        .event(EventKind::Error, Some(monitor), message);
                 }
             }
 
@@ -187,7 +251,10 @@ impl MonitorSupervisor {
                     ),
                 )
                 .await;
-                return SpawnOutcome::PermanentFailure;
+                return SpawnOutcome::PermanentFailure(format!(
+                    "Malformed monitor string '{}'",
+                    monitor
+                ));
             }
         };
 
@@ -205,7 +272,10 @@ impl MonitorSupervisor {
                     &format!("Monitor `{monitor}` references unknown platform `{platform_id}`."),
                 )
                 .await;
-                return SpawnOutcome::PermanentFailure;
+                return SpawnOutcome::PermanentFailure(format!(
+                    "Unknown platform '{}' for monitor '{}'",
+                    platform_id, monitor
+                ));
             }
         };
 
@@ -225,13 +295,17 @@ impl MonitorSupervisor {
                     ),
                 )
                 .await;
-                return SpawnOutcome::RetryableFailure;
+                return SpawnOutcome::RetryableFailure(format!(
+                    "Error getting token for platform '{}' while starting '{}': {}",
+                    platform_id, monitor, error
+                ));
             }
         };
 
         let username = username.clone();
+        let reporter = self.reporter.clone();
         let handle = tokio::spawn(async move {
-            monitor_stream(&username, &platform, &token).await;
+            monitor_stream(&username, &platform, &token, reporter).await;
         });
 
         SpawnOutcome::Started(handle)

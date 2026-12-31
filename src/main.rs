@@ -85,6 +85,8 @@ enum Commands {
         #[command(subcommand)]
         action: ThumbnailAction,
     },
+    /// Inspect a running instance in a terminal UI
+    Tui,
 }
 
 #[derive(Subcommand)]
@@ -201,6 +203,9 @@ async fn main() -> Result<()> {
         },
         Some(Commands::Thumbnail { action }) => {
             handle_thumbnail_action(action).await?;
+        }
+        Some(Commands::Tui) => {
+            tui::run().await?;
         }
         None => {
             match startup_tests().await {
@@ -416,7 +421,22 @@ async fn run_recording(platforms: &[PlatformConfig], cli_token: Option<String>) 
     }
     print_startup_info(platforms).await;
 
-    MonitorSupervisor::new(platforms.to_vec(), cli_token)
+    let reporter = server::Reporter::new();
+    let _server_guard = match server::serve(reporter.clone(), server::default_endpoint_path()).await
+    {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            eprintln!("Control server unavailable: {}", error);
+            None
+        }
+    };
+    reporter.event(
+        server::EventKind::App,
+        None,
+        format!("Watching {} monitor(s)", Config::get().get_monitors().len()),
+    );
+
+    MonitorSupervisor::new(platforms.to_vec(), cli_token, reporter)
         .run()
         .await
 }

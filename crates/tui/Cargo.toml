@@ -1,0 +1,11 @@
+[package]
+name = "tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4"
+ratatui = "0.30"
+server = { path = "../server" }
+tokio = { version = "1.51", features = ["macros", "rt-multi-thread", "sync", "time"] }

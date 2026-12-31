@@ -302,6 +302,26 @@ stream-recorder platform update [<id>]
 stream-recorder platform uninstall <id>
 ```
 
+#### `tui`
+
+Attach a terminal UI to a running `stream-recorder` process started normally. The recorder serves its live state on a local loopback endpoint, and the UI reconnects automatically if the recorder restarts.
+
+```bash
+stream-recorder tui
+```
+
+| Key        | Action                                  |
+| ---------- | --------------------------------------- |
+| `Tab`      | Switch between Status and History       |
+| `j` / `k`  | Move selection or scroll history        |
+| `g` / `G`  | Jump to first or last row               |
+| `1` / `2`  | Open Status or History directly         |
+| `q`        | Quit the UI (the recorder keeps running) |
+
+Mouse clicks switch pages from the sidebar and select table rows; the scroll wheel moves the selection in the Status and History pages.
+
+The Status page lists every monitor with its current phase, last check, next scheduled check and active detail. The History page lists recorded events such as monitors starting, streams going live, recordings, continuations, post-processing and errors.
+
 ## Features
 
 ### Discord Integration

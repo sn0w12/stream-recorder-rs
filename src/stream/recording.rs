@@ -10,6 +10,8 @@ use crate::stream::messages::{
 use crate::stream::postprocess::storage::{add_pending, remove_pending};
 use crate::utils::slugify;
 use chrono::{DateTime, Utc};
+use server::{EventKind, Phase, Reporter};
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::{Duration, sleep};
@@ -86,7 +88,9 @@ pub async fn record_segment(
     token: &str,
     is_continuation: bool,
     session_id: &str,
+    reporter: &Reporter,
 ) -> StreamResult<Option<String>> {
+    let monitor = format!("{}:{}", stream_info.platform.id, stream_info.username);
     println!(
         "Starting recording for stream: {} (title: {})",
         stream_info.username,
@@ -115,6 +119,11 @@ pub async fn record_segment(
             )
             .await;
         }
+        reporter.event(
+            EventKind::Recording,
+            Some(&monitor),
+            format!("Recording skipped by extension: {}", abort.reason),
+        );
         return Ok(None);
     }
 
@@ -126,6 +135,21 @@ pub async fn record_segment(
     let recorder = StreamRecorder::new(&mut command).await.inspect_err(|_| {
         remove_pending(std::slice::from_ref(&output_path));
     })?;
+
+    let file_name = Path::new(&output_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&output_path)
+        .to_string();
+    reporter.update_monitor(&monitor, |view| {
+        view.phase = Phase::Recording;
+        view.detail = Some(format!("Recording {}", file_name));
+    });
+    reporter.event(
+        EventKind::Recording,
+        Some(&monitor),
+        format!("Recording started: {}", file_name),
+    );
 
     if !is_continuation {
         let config = Config::get();
