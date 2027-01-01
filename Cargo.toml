@@ -15,10 +15,23 @@ linux-dbus-keyring = ["dbus-secret-service-keyring-store"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
-reqwest = { version = "0.13", default-features = false, features = ["multipart", "stream", "json", "rustls", "query", "blocking"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "multipart",
+    "stream",
+    "json",
+    "rustls",
+    "query",
+    "blocking",
+] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.51", features = ["macros", "rt-multi-thread", "process", "signal", "fs"] }
+tokio = { version = "1.51", features = [
+    "macros",
+    "rt-multi-thread",
+    "process",
+    "signal",
+    "fs",
+] }
 anyhow = "1.0"
 toml = "1.1"
 dirs = "6.0"
@@ -34,7 +47,7 @@ server = { path = "crates/server" }
 tui = { path = "crates/tui" }
 semver = "1.0"
 handlebars = "6.4.0"
-upio = { git = "https://github.com/sn0w12/upio", rev = "bc857b4f0800afa2d94e26d2aa44b7a387afea55" }
+upio = { git = "https://github.com/sn0w12/upio", rev = "58b30e4df9f05d07158d2664a6a5b16d2f451614" }
 tiny-table = { version = "0.2.2" }
 keyring-core = "1.0"
 mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
@@ -51,7 +64,9 @@ windows-native-keyring-store = "1.0"
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-dbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-openssl"], optional = true }
+dbus-secret-service-keyring-store = { version = "1.0", features = [
+    "crypto-openssl",
+], optional = true }
 
 [profile.release]
 opt-level = 3
