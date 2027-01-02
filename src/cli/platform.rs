@@ -305,10 +305,7 @@ async fn handle_debug_command(
         }
         PipelineOutcome::Offline => {
             if let Some(step_number) = report.offline_at_step {
-                println!(
-                    "Outcome: OFFLINE (live_check failed at step {})",
-                    step_number
-                );
+                println!("Outcome: OFFLINE (stopped at step {})", step_number);
             } else {
                 println!("Outcome: OFFLINE");
             }

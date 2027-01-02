@@ -162,9 +162,10 @@ That means you can do this:
 - Step 2: use `streams/{stream_id}/playback` to get the real playback URL.
 
 The initial variable map always includes at least `username` and, when
-available, `token`. If a step endpoint still contains an unresolved `{variable}`
-after substitution, the pipeline stops with an error instead of sending a request
-to the literal template.
+available, `token`. If a step endpoint uses a `{variable}` that no earlier step
+declares in `extract`, the pipeline stops with an error instead of sending a
+request to the literal template. If an earlier step declares the variable but
+the response does not provide it, the pipeline treats the stream as offline.
 
 ### Extract Paths
 

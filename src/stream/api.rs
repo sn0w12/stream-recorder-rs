@@ -4,7 +4,7 @@ use crate::platform::{
 };
 use reqwest::Client;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -57,6 +57,45 @@ fn substitute_variables(template: &str, vars: &HashMap<String, String>) -> Strin
     }
     resolved.push_str(rest);
     resolved
+}
+
+fn unresolved_placeholders(template: &str, vars: &HashMap<String, String>) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('}') else {
+            break;
+        };
+        let key = &after_start[..end];
+        if !vars.contains_key(key) {
+            missing.push(key.to_string());
+        }
+        rest = &after_start[end + 1..];
+    }
+    missing
+}
+
+enum EndpointResolution {
+    Resolved(String),
+    MissingExtract,
+    Invalid(String),
+}
+
+fn resolve_endpoint(
+    template: &str,
+    vars: &HashMap<String, String>,
+    declared_vars: &HashSet<String>,
+) -> EndpointResolution {
+    let endpoint = substitute_variables(template, vars);
+    if !endpoint.contains('{') && !endpoint.contains('}') {
+        return EndpointResolution::Resolved(endpoint);
+    }
+    let missing = unresolved_placeholders(template, vars);
+    if !missing.is_empty() && missing.iter().all(|name| declared_vars.contains(name)) {
+        return EndpointResolution::MissingExtract;
+    }
+    EndpointResolution::Invalid(endpoint)
 }
 
 /// Renders an extract spec as a template when it contains `{variable}`
@@ -292,7 +331,9 @@ async fn fetch_with_platform_vars(
 /// Steps are run in sequence. The variable map starts with `username` and
 /// grows with each step's `extract` entries. `{variable}` placeholders in
 /// endpoint templates are substituted before each request is made. An endpoint
-/// that still contains a placeholder after substitution is an error.
+/// that uses a placeholder no earlier step declares is an error. If a placeholder
+/// was declared by an earlier step's `extract` but the response did not provide
+/// a value, the stream is reported as [`PipelineOutcome::Offline`].
 ///
 /// If a step's `live_check` condition fails against the response JSON the
 /// function returns [`PipelineOutcome::Offline`] immediately. If all steps
@@ -332,18 +373,30 @@ async fn run_pipeline_internal(
         vars.insert("token".to_string(), token.to_string());
     }
     let mut debug_steps = Vec::new();
+    let mut declared_vars: HashSet<String> = HashSet::new();
 
     for (index, step) in platform.steps.iter().enumerate() {
-        // Substitute all known variables into the endpoint template.
-        let endpoint = substitute_variables(&step.endpoint, &vars);
-        if endpoint.contains('{') || endpoint.contains('}') {
-            return Err(format!(
-                "Step {} endpoint contains an unresolved variable after substitution: {}",
-                index + 1,
-                endpoint
-            )
-            .into());
-        }
+        let endpoint = match resolve_endpoint(&step.endpoint, &vars, &declared_vars) {
+            EndpointResolution::Resolved(endpoint) => endpoint,
+            EndpointResolution::MissingExtract => {
+                return Ok((
+                    PipelineOutcome::Offline,
+                    collect_debug.then_some(PipelineDebugReport {
+                        steps: debug_steps,
+                        final_vars: vars,
+                        offline_at_step: Some(index + 1),
+                    }),
+                ));
+            }
+            EndpointResolution::Invalid(endpoint) => {
+                return Err(format!(
+                    "Step {} endpoint contains an unresolved variable after substitution: {}",
+                    index + 1,
+                    endpoint
+                )
+                .into());
+            }
+        };
 
         let data = fetch_with_platform_vars(&endpoint, platform, &vars, 5, 1.0).await?;
         let live_check_debug = step
@@ -382,6 +435,7 @@ async fn run_pipeline_internal(
 
         // Extract variables from the response.
         let extracted_vars = extract_step_variables(step, &data, &mut vars);
+        declared_vars.extend(step.extract.keys().cloned());
 
         if collect_debug {
             debug_steps.push(PipelineDebugStep {
@@ -644,6 +698,101 @@ mod tests {
             .to_string();
         assert!(error.contains("unresolved variable"), "got: {error}");
         assert!(error.contains("missing_id"), "got: {error}");
+    }
+
+    #[test]
+    fn test_resolve_endpoint_treats_missing_declared_extract_as_missing() {
+        let vars = HashMap::from([("username".to_string(), "Shiranii".to_string())]);
+        let declared = HashSet::from(["user_id".to_string()]);
+
+        assert!(matches!(
+            resolve_endpoint(
+                "streaming/channel/{user_id}?ngsw-bypass=true",
+                &vars,
+                &declared
+            ),
+            EndpointResolution::MissingExtract
+        ));
+    }
+
+    #[test]
+    fn test_resolve_endpoint_rejects_undeclared_placeholder() {
+        let vars = HashMap::new();
+        let declared = HashSet::new();
+
+        assert!(matches!(
+            resolve_endpoint("streams/{missing_id}", &vars, &declared),
+            EndpointResolution::Invalid(endpoint) if endpoint.contains("missing_id")
+        ));
+    }
+
+    #[test]
+    fn test_resolve_endpoint_substitutes_known_variable() {
+        let vars = HashMap::from([("username".to_string(), "Shiranii".to_string())]);
+        let declared = HashSet::new();
+
+        assert!(matches!(
+            resolve_endpoint("account?usernames={username}", &vars, &declared),
+            EndpointResolution::Resolved(endpoint) if endpoint == "account?usernames=Shiranii"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_run_pipeline_returns_offline_when_extract_missing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let address = listener.local_addr().expect("read local address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let body = r#"{"success":true,"response":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        });
+
+        let mut extract = HashMap::new();
+        extract.insert("user_id".to_string(), "response[0].id".to_string());
+        let platform = PlatformConfig {
+            id: "fansly".to_string(),
+            name: "Fansly".to_string(),
+            icon: None,
+            base_url: format!("http://{address}/"),
+            fallback_base_urls: None,
+            token_name: None,
+            headers: HashMap::new(),
+            steps: vec![
+                PipelineStep {
+                    endpoint: "account?usernames={username}".to_string(),
+                    live_check: None,
+                    extract,
+                },
+                PipelineStep {
+                    endpoint: "streaming/channel/{user_id}".to_string(),
+                    live_check: Some(LiveCheck::Path("response.stream.playbackUrl".to_string())),
+                    extract: HashMap::new(),
+                },
+            ],
+            source_url: None,
+            version: "1.0.0".to_string(),
+            stream_recorder_version: None,
+            title_clean_regex: None,
+        };
+
+        let outcome = run_pipeline("Shiranii", &platform, "")
+            .await
+            .expect("missing extracted variable should produce offline state");
+        server.join().expect("local test server should exit");
+
+        assert!(matches!(outcome, PipelineOutcome::Offline));
     }
 
     #[test]
